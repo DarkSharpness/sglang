@@ -422,6 +422,8 @@ class Req(ReqDllmMixin):
         self._think_end_matcher: Optional[TokenSequenceMatcher] = None
         self._think_end_match_len = 0
         self._think_start_match_len = 0
+        # [matcher, held_reply, matched_len] per implicit think exit
+        self._implicit_exit_state: Optional[list] = None
 
         # The request clips its limits in place; the incoming params stay as
         # received, since pipeline stages relay them onward.
@@ -1669,7 +1671,11 @@ class Req(ReqDllmMixin):
         self.request_finish(FINISH_ABORT(error_msg, status_code, err_type))
 
     def update_reasoning_tokens(
-        self, token_id, think_end_ids, think_end_lookahead_id=None
+        self,
+        token_id,
+        think_end_ids,
+        think_end_lookahead_id=None,
+        implicit_exit_ids=None,
     ):
         if self._is_reasoning_over:
             return
@@ -1679,6 +1685,12 @@ class Req(ReqDllmMixin):
 
         if self._think_end_matcher is None:
             self._think_end_matcher = TokenSequenceMatcher(think_end_ids)
+        if self._implicit_exit_state is None:
+            self._implicit_exit_state = [
+                [TokenSequenceMatcher(ids), held_reply, 0]
+                for ids, held_reply in (implicit_exit_ids or ())
+                if ids
+            ]
 
         matched = self._think_end_match_len
         for position, token in enumerate(token_id):
@@ -1691,12 +1703,27 @@ class Req(ReqDllmMixin):
                 self.reasoning_tokens += position + 1
                 self._is_reasoning_over = True
                 return
+            for state in self._implicit_exit_state:
+                matcher, held_reply, exit_matched = state
+                exit_matched = matcher.advance(exit_matched, token)
+                state[2] = exit_matched
+                if exit_matched == len(matcher):
+                    if held_reply:
+                        # The think channel held the reply: none was reasoning.
+                        self.reasoning_tokens = 0
+                    else:
+                        # The exit marker opens the reply; it is not reasoning.
+                        self.reasoning_tokens = max(
+                            0, self.reasoning_tokens + position + 1 - len(matcher)
+                        )
+                    self._is_reasoning_over = True
+                    return
 
         self._think_end_match_len = matched
         self.reasoning_tokens += len(token_id)
 
     def update_self_opened_reasoning_tokens(
-        self, token_id, think_start_ids, think_end_ids
+        self, token_id, think_start_ids, think_end_ids, implicit_exit_ids=None
     ):
         """Count reasoning the model opens itself; an output not opening with the start tag has none."""
         if self._is_reasoning_over:
@@ -1717,7 +1744,9 @@ class Req(ReqDllmMixin):
             if self._think_start_match_len == len(think_start_ids):
                 self.reasoning_tokens += len(think_start_ids)
 
-        self.update_reasoning_tokens(token_id[consumed:], think_end_ids)
+        self.update_reasoning_tokens(
+            token_id[consumed:], think_end_ids, implicit_exit_ids=implicit_exit_ids
+        )
 
     def __repr__(self):
         return (

@@ -390,5 +390,21 @@ def test_fnc_stream_reasoning_off_skipped_think_recovers_content() -> None:
     assert content == "bare answer"
 
 
+class _MarkerTokenizer:
+    _IDS = {RESPONSE_OPEN: [1, 6, 3], RESPONSE_CLOSE: [4, 6, 3]}
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return list(self._IDS[text])
+
+
+def test_implicit_think_exit_token_ids() -> None:
+    """Usage accounting leaves reasoning on the same channel exits as parsing."""
+    detector = KimiK3Detector(force_reasoning=True)
+    assert detector.get_implicit_think_exit_token_ids(_MarkerTokenizer()) == [
+        ([1, 6, 3], False),
+        ([4, 6, 3], True),
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

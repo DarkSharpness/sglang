@@ -1057,6 +1057,12 @@ class Scheduler(
                         self.tokenizer
                     )
                 )
+                self.model_config.implicit_think_exit_ids = (
+                    reasoning_parser.detector.get_implicit_think_exit_token_ids(
+                        self.tokenizer
+                    )
+                    or None
+                )
             else:
                 logger.warning(
                     "Reasoning parser think_end_token %r (tool_start_token %r) has "

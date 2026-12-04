@@ -678,6 +678,11 @@ class ResponseTemplateReasoningDetector:
     def get_self_opened_think_start_token_ids(self, tokenizer) -> list[int] | None:
         return None
 
+    def get_implicit_think_exit_token_ids(
+        self, tokenizer
+    ) -> list[tuple[list[int], bool]]:
+        return []
+
     def starts_message(self, prefix: str) -> bool:
         """Whether output after `prefix` starts the assistant message, and so
         may skip the reasoning."""

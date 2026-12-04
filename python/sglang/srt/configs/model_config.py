@@ -20,7 +20,7 @@ import os
 from enum import Enum, IntEnum, auto
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Set, Union
+from typing import Any, Callable, List, Optional, Set, Tuple, Union
 
 import torch
 from transformers import PretrainedConfig
@@ -1077,6 +1077,8 @@ class ModelConfig:
         self.think_end_ids: Optional[List[int]] = None
         self.think_end_lookahead_id: Optional[int] = None
         self.self_opened_think_start_ids: Optional[List[int]] = None
+        # (token_ids, held_reply) sequences that also end reasoning
+        self.implicit_think_exit_ids: Optional[List[Tuple[List[int], bool]]] = None
         self.request_selectable_think_end_id_sequences: Optional[List[List[int]]] = None
 
         # multimodal

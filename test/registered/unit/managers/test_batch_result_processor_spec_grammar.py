@@ -338,6 +338,37 @@ class TestReasoningTokenAccounting(CustomTestCase):
                 processor._maybe_update_reasoning_tokens(req, token)
             self.assertEqual(req.reasoning_tokens, 0)
 
+    def test_implicit_think_exits_end_reasoning_by_token_id(self):
+        """Kimi K3: a response opener ends reasoning; a response closer inside
+        the think channel means the channel held the reply (skipped think)."""
+        think_close, response_open, response_close = [4, 5, 3], [1, 6, 3], [4, 6, 3]
+        for batches, expected in (
+            # Normal: think close counts as reasoning.
+            ([10, 11, [4, 5], [3, 1, 6, 3, 20, 4, 6, 3]], 5),
+            # Response opener without a think close; the opener is not reasoning.
+            ([10, 11, [1, 6], 3, 20, 21], 2),
+            ([[1, 6, 3], 20], 0),
+            # Skipped think: the reply before the response closer is content.
+            ([20, 21, 22, [4, 6], [3, 4, 5, 3]], 0),
+            # A delayed think close after a skipped reply changes nothing.
+            ([20, [4, 6, 3], [4, 5, 3]], 0),
+            # Ordinary ids spelling the closer (not 4, 6, 3) stay reasoning.
+            ([10, 4, 7, 3, 11, [4, 5, 3], 20], 8),
+        ):
+            with self.subTest(batches=batches):
+                req = _make_req(terminate_after=99)
+                req.require_reasoning = True
+                processor = _make_processor()
+                processor.model_config.think_end_ids = think_close
+                processor.model_config.implicit_think_exit_ids = [
+                    (response_open, False),
+                    (response_close, True),
+                ]
+                for batch in batches:
+                    processor._maybe_update_reasoning_tokens(req, batch)
+                self.assertTrue(req._is_reasoning_over)
+                self.assertEqual(req.reasoning_tokens, expected)
+
     def test_disagg_rebootstrap_does_not_recount_boundary(self):
         req = _make_req(terminate_after=99)
         req.require_reasoning = True

@@ -135,6 +135,16 @@ class BaseReasoningFormatDetector:
         """Start tag the model emits itself when it chooses to think unforced; None if it never does."""
         return None
 
+    def get_implicit_think_exit_token_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[Tuple[List[int], bool]]:
+        """Token sequences besides the think-end that also leave reasoning.
+
+        Each entry is ``(token_ids, held_reply)``: when ``held_reply`` is True
+        the sequence proves the text before it was the reply, not reasoning.
+        """
+        return []
+
     def get_answer_frame(self) -> Optional[AnswerFrame]:
         return None
 
@@ -852,6 +862,19 @@ class KimiK3Detector(BaseReasoningFormatDetector):
         self._streamed_reasoning: list[str] = []
         self.replayed_reasoning_chars = 0
         self._discard_delayed_think_close = False
+
+    def get_implicit_think_exit_token_ids(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> List[Tuple[List[int], bool]]:
+        # Token ids, not text: reasoning may quote these spellings as ordinary
+        # characters. A response opener ends reasoning; a response closer
+        # inside the think channel means it held the reply (skipped think).
+        exits = []
+        for marker, held_reply in ((RESPONSE_OPEN, False), (RESPONSE_CLOSE, True)):
+            token_ids = tokenizer.encode(marker, add_special_tokens=False)
+            if token_ids:
+                exits.append((list(token_ids), held_reply))
+        return exits
 
     def _clean_content(self, text: str) -> str:
         tools_idx = text.find(TOOLS_OPEN)

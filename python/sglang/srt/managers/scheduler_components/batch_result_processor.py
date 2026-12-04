@@ -1718,7 +1718,10 @@ class SchedulerBatchResultProcessor:
             think_start_ids = self.model_config.self_opened_think_start_ids
             if think_start_ids:
                 req.update_self_opened_reasoning_tokens(
-                    next_token_id, think_start_ids, self.model_config.think_end_ids
+                    next_token_id,
+                    think_start_ids,
+                    self.model_config.think_end_ids,
+                    getattr(self.model_config, "implicit_think_exit_ids", None),
                 )
             return
         think_end_ids = self.model_config.think_end_ids
@@ -1736,7 +1739,10 @@ class SchedulerBatchResultProcessor:
             if not think_end_ids:
                 return
         req.update_reasoning_tokens(
-            next_token_id, think_end_ids, self.model_config.think_end_lookahead_id
+            next_token_id,
+            think_end_ids,
+            self.model_config.think_end_lookahead_id,
+            getattr(self.model_config, "implicit_think_exit_ids", None),
         )
 
     def _mamba_prefix_cache_update(
