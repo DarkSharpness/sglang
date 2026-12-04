@@ -67,7 +67,9 @@ class KimiK3Detector(BaseFormatDetector):
 
     ``type="string"`` argument values are raw text; other types are
     JSON-decoded. Attribute values reverse the template's ``&amp;``/``&quot;``
-    escaping.
+    escaping. A key repeated within one call keeps its first value, in both
+    streaming and non-streaming parsing, so the streamed arguments never hold
+    a duplicate JSON member.
     """
 
     def __init__(self):
@@ -80,6 +82,10 @@ class KimiK3Detector(BaseFormatDetector):
         self._argument_type = None
         self._argument_value = ""
         self._argument_count = 0
+        # Keys already emitted in the current call, and whether the argument
+        # being consumed repeats one of them and is dropped.
+        self._seen_keys: set[str] = set()
+        self._skip_argument = False
         self.incomplete_tool_call_indices: set[int] = set()
 
     def has_tool_call(self, text: str) -> bool:
@@ -131,6 +137,8 @@ class KimiK3Detector(BaseFormatDetector):
         for arg in _ARG_RE.finditer(body):
             arg_attrs = _parse_attrs(arg["attrs"])
             key = arg_attrs.get("key", "")
+            if key in arguments:
+                continue  # First value wins, as in streaming.
             arg_type = arg_attrs.get("type", "string")
             raw_value = arg["val"]
             if arg_type == "string":
@@ -209,6 +217,8 @@ class KimiK3Detector(BaseFormatDetector):
             self._argument_type = None
             self._argument_value = ""
             self._argument_count = 0
+            self._seen_keys = set()
+            self._skip_argument = False
             return StreamingParseResult()
 
     def _stream_calls(self) -> list[ToolCallItem]:
@@ -242,13 +252,17 @@ class KimiK3Detector(BaseFormatDetector):
                 )
                 value = remaining[:count]
                 self._tool_pos += count
-                if self._argument_type == "string":
+                if self._skip_argument:
+                    pass
+                elif self._argument_type == "string":
                     emit(json.dumps(value, ensure_ascii=False)[1:-1], value)
                 else:
                     self._argument_value += value
                 if end < 0:
                     break
-                if self._argument_type == "string":
+                if self._skip_argument:
+                    pass
+                elif self._argument_type == "string":
                     emit('"', argument_close)
                 else:
                     try:
@@ -262,6 +276,7 @@ class KimiK3Detector(BaseFormatDetector):
                 self._tool_pos += len(argument_close)
                 self._argument_type = None
                 self._argument_value = ""
+                self._skip_argument = False
                 continue
 
             # Whitespace between XTML elements is not part of any argument.
@@ -301,16 +316,23 @@ class KimiK3Detector(BaseFormatDetector):
                 self.streamed_args_for_tool.append("")
                 self.incomplete_tool_call_indices.add(self.current_tool_id)
                 self._argument_count = 0
+                self._seen_keys = set()
                 self._in_call = True
                 emit("{", header[0], name=name)
             else:
-                prefix = ", " if self._argument_count else ""
-                prefix += json.dumps(attrs.get("key", ""), ensure_ascii=False) + ": "
+                key = attrs.get("key", "")
                 self._argument_type = attrs.get("type", "string")
-                if self._argument_type == "string":
-                    prefix += '"'
-                emit(prefix, header[0])
-                self._argument_count += 1
+                if key in self._seen_keys:
+                    # Consume the repeated argument without emitting it.
+                    self._skip_argument = True
+                else:
+                    self._seen_keys.add(key)
+                    prefix = ", " if self._argument_count else ""
+                    prefix += json.dumps(key, ensure_ascii=False) + ": "
+                    if self._argument_type == "string":
+                        prefix += '"'
+                    emit(prefix, header[0])
+                    self._argument_count += 1
             self._tool_pos += header.end()
         return calls
 

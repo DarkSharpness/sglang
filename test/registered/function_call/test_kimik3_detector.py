@@ -216,5 +216,70 @@ def test_nameless_call_is_skipped_like_non_streaming():
     assert json.loads(actual) == json.loads(expected[0].parameters)
 
 
+def _arg(key: str, arg_type: str, value: str) -> str:
+    return (
+        f'<|open|>argument key="{key}" type="{arg_type}"<|sep|>'
+        f"{value}<|close|>argument<|sep|>"
+    )
+
+
+_DUPLICATE_KEYS_TEXT = (
+    TOOLS_OPEN
+    + '<|open|>call tool="python" index="1"<|sep|>'
+    + _arg("code", "string", 'first "value"')
+    + _arg("obj", "object", '{"a": 1}')
+    + _arg("code", "string", "second value")
+    + _arg("n", "number", "1")
+    + _arg("obj", "object", '{"a": 2}')
+    + _arg("n", "number", "2")
+    + _arg("code", "number", "3")
+    + "<|close|>call<|sep|>"
+    + '<|open|>call tool="python" index="2"<|sep|>'
+    + _arg("code", "string", "other call")
+    + _arg("code", "string", "dup")
+    + "<|close|>call<|sep|>"
+    + TOOLS_CLOSE
+)
+_DUPLICATE_KEYS_EXPECTED = [
+    '{"code": "first \\"value\\"", "obj": {"a": 1}, "n": 1}',
+    '{"code": "other call"}',
+]
+
+
+def test_duplicate_keys_keep_first_value_non_streaming():
+    calls = KimiK3Detector().detect_and_parse(_DUPLICATE_KEYS_TEXT, []).calls
+    assert [c.parameters for c in calls] == _DUPLICATE_KEYS_EXPECTED
+
+
+@pytest.mark.parametrize("size", [1, 3, 7, 23, 4096])
+def test_duplicate_keys_keep_first_value_streaming(size):
+    """A repeated key must not reach the client as a duplicate JSON member;
+    the streamed arguments match the non-streaming ones exactly."""
+    detector = KimiK3Detector()
+    _, calls = _stream(
+        detector, _chunks(_DUPLICATE_KEYS_TEXT, size), [_make_tool("python")]
+    )
+    assert [c.name for c in calls if c.name] == ["python", "python"]
+    for i, expected in enumerate(_DUPLICATE_KEYS_EXPECTED):
+        actual = "".join(c.parameters for c in calls if c.tool_index == i)
+        assert actual == expected
+        assert detector.streamed_args_for_tool[i] == expected
+        assert detector.prev_tool_call_arr[i]["arguments"] == json.loads(expected)
+    assert detector.incomplete_tool_call_indices == set()
+
+
+def test_truncated_duplicate_argument_emits_nothing():
+    detector = KimiK3Detector()
+    text = (
+        TOOLS_OPEN
+        + '<|open|>call tool="python" index="1"<|sep|>'
+        + _arg("code", "string", "kept")
+        + '<|open|>argument key="code" type="string"<|sep|>dropped <|close|>arg'
+    )
+    _, calls = _stream(detector, _chunks(text, 4), [_make_tool("python")])
+    assert "".join(c.parameters for c in calls) == '{"code": "kept"'
+    assert detector.incomplete_tool_call_indices == {0}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

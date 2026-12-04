@@ -6,6 +6,7 @@
 //! (`python_json_reencode`), except lone surrogates. `_ATTR_RE`'s `\w` is the
 //! regex crate's, which differs from Python's only outside ASCII.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -137,23 +138,27 @@ fn parse_calls(section: &str) -> Vec<(String, String)> {
 }
 
 /// `_decode_call`: `type="string"` values stay raw text, the rest are JSON with
-/// the raw text as fallback.
+/// the raw text as fallback. A repeated key keeps its first value.
 fn decode_call(attrs: &str, body: &str) -> Option<(String, String)> {
     let name = attr(attrs, "tool").unwrap_or_default();
     if name.is_empty() {
         return None;
     }
-    let arguments =
-        blocks(body, ARGUMENT_OPEN, ARGUMENT_CLOSE)
-            .into_iter()
-            .map(|(arg_attrs, raw)| {
-                let value = match attr(arg_attrs, "type").as_deref().unwrap_or("string") {
-                    "string" => None,
-                    _ => python_json_reencode(raw),
-                };
-                let value = value.unwrap_or_else(|| python_json(&Value::String(raw.into()), false));
-                (attr(arg_attrs, "key").unwrap_or_default(), value)
-            });
+    let mut seen = HashSet::new();
+    let arguments = blocks(body, ARGUMENT_OPEN, ARGUMENT_CLOSE)
+        .into_iter()
+        .filter_map(|(arg_attrs, raw)| {
+            let key = attr(arg_attrs, "key").unwrap_or_default();
+            if !seen.insert(key.clone()) {
+                return None;
+            }
+            let value = match attr(arg_attrs, "type").as_deref().unwrap_or("string") {
+                "string" => None,
+                _ => python_json_reencode(raw),
+            };
+            let value = value.unwrap_or_else(|| python_json(&Value::String(raw.into()), false));
+            Some((key, value))
+        });
     Some((name, python_dict(arguments)))
 }
 
