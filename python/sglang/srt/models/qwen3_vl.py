@@ -121,6 +121,17 @@ def _resolve_vision_parallel_group(
     return "attn_tp" if parallel_group is None else parallel_group
 
 
+def _inplace_vision_act(hidden_act) -> Optional[Callable[[torch.Tensor], torch.Tensor]]:
+    """In-place op computing exactly ``ACT2FN[hidden_act]``, or None if unknown."""
+    if hidden_act == "gelu":
+        return partial(torch.ops.aten.gelu_, approximate="none")
+    if hidden_act == "gelu_pytorch_tanh":
+        return partial(torch.ops.aten.gelu_, approximate="tanh")
+    if hidden_act in ("silu", "swish"):
+        return torch.ops.aten.silu_
+    return None
+
+
 class Qwen3_VisionMLP(nn.Module):
     def __init__(
         self,
@@ -167,10 +178,21 @@ class Qwen3_VisionMLP(nn.Module):
             use_dp_attention_reduce=is_dp_attention_enabled(),
         )
         self.act = ACT2FN[hidden_act]
+        self._inplace_act = _inplace_vision_act(hidden_act)
 
     def forward(self, x: torch.Tensor):
         x_fc1, _ = self.linear_fc1(x)
-        mlp_output, _ = self.linear_fc2(self.act(x_fc1))
+        if (
+            self._inplace_act is not None
+            and x_fc1.is_cuda
+            and not torch.is_grad_enabled()
+        ):
+            # FC1's output is private to this MLP: activate it in place so a
+            # second FC1-sized tensor is not live alongside it during FC2.
+            x_fc1 = self._inplace_act(x_fc1)
+        else:
+            x_fc1 = self.act(x_fc1)
+        mlp_output, _ = self.linear_fc2(x_fc1)
         return mlp_output
 
 
