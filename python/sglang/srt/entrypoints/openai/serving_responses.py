@@ -640,6 +640,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                             if processed_messages
                             else None
                         ),
+                        renderer_handles_response_format=(
+                            processed_messages is not None
+                            and self._encoding_adapter is not None
+                            and self._encoding_adapter.renders_response_format
+                        ),
                     )
                     if processed_messages is not None:
                         set_request_reasoning_end_token_ids(
@@ -889,6 +894,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             stop=request.stop,
             reasoning_effort=(request.reasoning.effort if request.reasoning else None),
             chat_template_kwargs=request.chat_template_kwargs,
+            # Renderers that state the requested format in the prompt read it
+            # here; the grammar itself comes from ResponsesRequest.
+            response_format=request.chat_response_format(),
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
         if native:

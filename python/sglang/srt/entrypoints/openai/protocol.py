@@ -58,6 +58,9 @@ from openai.types.responses.response_function_tool_call_param import (
     ResponseFunctionToolCallParam,
 )
 from openai.types.shared.response_format_json_object import ResponseFormatJSONObject
+from openai.types.shared.response_format_text import (
+    ResponseFormatText as OpenAIResponseFormatText,
+)
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -2225,6 +2228,23 @@ class ResponsesRequest(PDRoutingFields):
         schema = response_format.schema_
         return convert_json_schema_to_str(schema) if schema is not None else None
 
+    def chat_response_format(self) -> Optional[Dict[str, Any]]:
+        """``text.format`` in the Chat Completions ``response_format`` wire
+        shape, for renderers that state the requested format in the prompt."""
+        response_format = self.text.format if self.text is not None else None
+        if isinstance(
+            response_format, (OpenAIResponseFormatText, ResponseFormatJSONObject)
+        ):
+            return {"type": response_format.type}
+        if not isinstance(response_format, ResponseFormatTextJSONSchemaConfig):
+            return None
+        # Forward only the fields the client set, so renderers see no
+        # defaulted nulls (description/strict) the client never sent.
+        json_schema = response_format.model_dump(
+            exclude_unset=True, by_alias=True, exclude={"type"}
+        )
+        return {"type": "json_schema", "json_schema": json_schema}
+
     def is_include_output_logprobs(self) -> bool:
         return bool(self.include and "message.output_text.logprobs" in self.include)
 
@@ -2258,8 +2278,14 @@ class ResponsesRequest(PDRoutingFields):
         default_params: Optional[Dict] = None,
         stop: Optional[Union[str, List[str]]] = None,
         tool_call_constraint: Optional[ToolCallConstraint] = None,
+        renderer_handles_response_format: bool = False,
     ) -> Dict[str, Any]:
         """Convert to sampling parameters for generation.
+
+        ``renderer_handles_response_format`` mirrors the Chat Completions rule:
+        when the renderer states ``text.format`` in the prompt, a forced tool
+        call drops the JSON grammar instead of conflicting with it, and a
+        ``strict: false`` schema goes unconstrained.
 
         ``default_max_tokens`` may be ``None``: when neither it nor
         ``max_output_tokens`` is set, ``max_new_tokens`` is left ``None`` so the
@@ -2310,6 +2336,18 @@ class ResponsesRequest(PDRoutingFields):
                 params[key] = value
 
         json_schema = self._json_schema_from_text_format(self.text)
+        if json_schema is not None and renderer_handles_response_format:
+            forces_tool_call = (
+                tool_call_constraint is not None
+                and tool_call_constraint[0] != "full_assistant_ebnf"
+                and self.effective_tool_choice() not in ("auto", "none")
+            )
+            response_format = self.text.format
+            if forces_tool_call or (
+                isinstance(response_format, ResponseFormatTextJSONSchemaConfig)
+                and response_format.strict is False
+            ):
+                json_schema = None
         if json_schema is not None:
             params["json_schema"] = json_schema
 

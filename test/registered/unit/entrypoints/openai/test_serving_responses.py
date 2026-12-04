@@ -869,6 +869,47 @@ class MultimodalRequestTestCase(CustomTestCase):
                 self.assertEqual(request_prompts, [[4, 5, 6]])
 
 
+class KimiK3ResponseFormatTestCase(CustomTestCase):
+    def test_text_format_reaches_the_k3_encoder(self):
+        """Bug regression: the Responses-to-Chat handoff dropped text.format, so
+        the K3 encoder rendered no schema instructions while the JSON grammar
+        still applied."""
+        serving = make_serving()
+        serving.template_manager.chat_template_name = None
+        serving.chat_encoding_spec = "kimi_k3"
+        with patch("sglang.srt.entrypoints.openai.serving_kimi_k3.KimiK3ChatWire"):
+            serving._encoding_adapter = serving._build_chat_encoding_adapter()
+        tokenizer = Mock()
+        tokenizer.apply_chat_template.return_value = [1, 2]
+        serving._encoding_adapter._tokenizer = tokenizer
+        schema = {"type": "object", "properties": {"age": {"type": "integer"}}}
+        for fmt, expected in [
+            (
+                {"type": "json_schema", "name": "p", "schema": schema, "strict": True},
+                {
+                    "type": "json_schema",
+                    "json_schema": {"name": "p", "schema": schema, "strict": True},
+                },
+            ),
+            ({"type": "json_object"}, {"type": "json_object"}),
+            (None, None),
+        ]:
+            with self.subTest(fmt=fmt):
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    store=False,
+                    **({"text": {"format": fmt}} if fmt else {}),
+                )
+                asyncio.run(
+                    serving._make_request(
+                        request, None, serving.tokenizer_manager.tokenizer
+                    )
+                )
+                kwargs = tokenizer.apply_chat_template.call_args.kwargs
+                self.assertEqual(kwargs.get("response_format"), expected)
+
+
 class OutputItemsTestCase(CustomTestCase):
     def setUp(self):
         # qwen3_coder is the default for this class; the one no-native-parser

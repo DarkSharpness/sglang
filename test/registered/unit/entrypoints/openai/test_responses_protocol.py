@@ -120,6 +120,99 @@ class ResponsesSamplingParamsTestCase(CustomTestCase):
                 tool_call_constraint=("json_schema", {"type": "object"}),
             )
 
+    def test_text_format_as_chat_response_format(self):
+        """text.format must reach chat renderers in the Chat response_format
+        shape, carrying only the fields the client set."""
+        schema = {"type": "object", "properties": {"age": {"type": "integer"}}}
+        for fmt, expected in [
+            (None, None),
+            ({"type": "text"}, {"type": "text"}),
+            ({"type": "json_object"}, {"type": "json_object"}),
+            (
+                {"type": "json_schema", "name": "p", "schema": schema},
+                {"type": "json_schema", "json_schema": {"name": "p", "schema": schema}},
+            ),
+            (
+                {
+                    "type": "json_schema",
+                    "name": "p",
+                    "description": "a person",
+                    "schema": schema,
+                    "strict": True,
+                },
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "p",
+                        "description": "a person",
+                        "schema": schema,
+                        "strict": True,
+                    },
+                },
+            ),
+        ]:
+            with self.subTest(fmt=fmt):
+                req = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    store=False,
+                    **({"text": {"format": fmt}} if fmt else {}),
+                )
+                self.assertEqual(req.chat_response_format(), expected)
+
+    def test_renderer_held_format_yields_to_forced_tool_call(self):
+        """When the renderer states text.format in the prompt, a forced tool call
+        keeps its grammar instead of failing on the JSON one, as in Chat."""
+        tools = [{"type": "function", "name": "f", "parameters": {"type": "object"}}]
+        tool_grammar = ("json_schema", {"type": "array"})
+        for tool_choice in ("required", {"type": "function", "name": "f"}):
+            with self.subTest(tool_choice=tool_choice):
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    store=False,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    text={"format": {"type": "json_object"}},
+                )
+                params = request.to_sampling_params(
+                    default_max_tokens=128,
+                    default_params={},
+                    tool_call_constraint=tool_grammar,
+                    renderer_handles_response_format=True,
+                )
+                self.assertEqual(json.loads(params["json_schema"]), {"type": "array"})
+                # Without the renderer the format is only a grammar: refuse.
+                with self.assertRaisesRegex(ValueError, r"text\.format"):
+                    request.to_sampling_params(
+                        default_max_tokens=128,
+                        default_params={},
+                        tool_call_constraint=tool_grammar,
+                    )
+
+    def test_renderer_held_non_strict_schema_is_unconstrained(self):
+        """strict=false leaves the schema to the prompt only when the renderer
+        states it there; strict true/unset keep the grammar."""
+        schema = {"type": "object"}
+        for strict, renderer, constrained in [
+            (False, True, False),
+            (False, False, True),
+            (True, True, True),
+            (None, True, True),
+        ]:
+            with self.subTest(strict=strict, renderer=renderer):
+                fmt = {"type": "json_schema", "name": "p", "schema": schema}
+                if strict is not None:
+                    fmt["strict"] = strict
+                params = ResponsesRequest(
+                    model="x", input="hi", store=False, text={"format": fmt}
+                ).to_sampling_params(
+                    default_max_tokens=128,
+                    default_params={},
+                    renderer_handles_response_format=renderer,
+                )
+                self.assertEqual("json_schema" in params, constrained)
+
 
 class IncludeOutputLogprobsTestCase(CustomTestCase):
     def test_detected_only_for_logprobs_include(self):
