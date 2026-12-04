@@ -68,6 +68,10 @@ class DeepSeekV3Detector(BaseFormatDetector):
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=normal_text, calls=[])
         match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
+        if not match_result_list:
+            # The section marker is present but no complete call: keep the
+            # model output as content rather than dropping it.
+            return StreamingParseResult(normal_text=text, calls=[])
         calls = []
         try:
             for match_result in match_result_list:

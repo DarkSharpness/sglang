@@ -1620,6 +1620,47 @@ class TestDeepSeekV3Detector(unittest.TestCase):
             "<｜tool▁calls▁end｜>",
         )
 
+    def test_detect_and_parse_marker_without_call_keeps_content(self):
+        """Section marker with no complete call returns the output as content."""
+        for detector, text in [
+            (
+                DeepSeekV3Detector(),
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function"
+                '<｜tool▁sep｜>get_weather\n```json\n{"city": "Paris"',
+            ),
+            (DeepSeekV3Detector(), "Let me check. <｜tool▁calls▁begin｜>"),
+            (
+                DeepSeekV31Detector(),
+                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_weather"
+                '<｜tool▁sep｜>{"city": "Paris"',
+            ),
+        ]:
+            with self.subTest(detector=type(detector).__name__, text=text):
+                result = detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.calls, [])
+                self.assertEqual(result.normal_text, text)
+
+    def test_parse_non_stream_marker_without_call_keeps_content(self):
+        """Through FunctionCallParser, the malformed output is not lost."""
+        text = "<｜tool▁calls▁begin｜>function<｜tool▁sep｜>get_weather"
+        parser = FunctionCallParser(tools=self.tools, tool_call_parser="deepseekv3")
+        normal_text, calls = parser.parse_non_stream(text)
+        self.assertEqual(calls, [])
+        self.assertEqual(normal_text, text)
+
+    def test_detect_and_parse_valid_call_unchanged(self):
+        """Control: a complete call still parses, and prefix text is kept."""
+        text = (
+            "Sure. <｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function"
+            '<｜tool▁sep｜>get_weather\n```json\n{"city": "Paris"}\n```'
+            "<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "Sure.")
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "get_weather")
+        self.assertEqual(json.loads(result.calls[0].parameters), {"city": "Paris"})
+
 
 class TestDeepSeekV32Detector(unittest.TestCase):
     def setUp(self):
