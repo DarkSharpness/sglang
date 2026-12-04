@@ -298,6 +298,8 @@ class LegacyStructuralTagResponseFormat(BaseModel):
     structures: List[StructuresResponseFormat]
     triggers: List[str]
     at_least_one: bool = False
+    # Max consecutive whitespace in every structure's JSON (xgrammar only).
+    max_whitespace_cnt: Optional[int] = None
 
 
 StructuralTagResponseFormat: TypeAlias = Union[

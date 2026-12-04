@@ -18,6 +18,7 @@ from typing import (
     Optional,
 )
 
+from sglang.srt.constrained.utils import fill_json_whitespace_cap
 from sglang.srt.runtime_context import get_model, get_serving
 
 
@@ -381,6 +382,23 @@ def _build_video_config(request: ChatCompletionRequest) -> dict[str, Any] | None
         # a model-specific public processor option.
         config["_question"] = question
     return config or None
+
+
+def _cap_tool_call_whitespace(
+    constraint: ToolCallConstraint | None,
+) -> ToolCallConstraint | None:
+    """Bound whitespace runs in the JSON of a server-generated tool-call tag.
+
+    Unbounded, a JSON value boundary keeps admitting whitespace once the
+    grammar masks the model's intended token, so the call can run to
+    max_tokens and come back truncated. Caps the tag already sets stay.
+    """
+    if constraint is None or constraint[0] != "structural_tag":
+        return constraint
+    cap = get_serving().tool_call_max_whitespace_cnt
+    if cap is not None and cap > 0:
+        fill_json_whitespace_cap(constraint[1], cap)
+    return constraint
 
 
 class OpenAIServingChat(OpenAIServingBase):
@@ -1658,7 +1676,9 @@ class OpenAIServingChat(OpenAIServingBase):
             parallel_tool_calls=request.parallel_tool_calls,
             message_start=True,
         )
-        return None if tag is None else ("structural_tag", tag)
+        return (
+            None if tag is None else _cap_tool_call_whitespace(("structural_tag", tag))
+        )
 
     def _settle_response_template_stop(
         self,
@@ -1919,7 +1939,7 @@ class OpenAIServingChat(OpenAIServingBase):
         if self._requires_response_template_detokenization(request):
             configure_response_template_request(request)
             result.uses_response_template = True
-        result.tool_call_constraint = tool_call_constraint
+        result.tool_call_constraint = _cap_tool_call_whitespace(tool_call_constraint)
         result.require_reasoning = thinking_mode
         if template_tool_parser is not None and result.uses_response_template:
             self._record_template_tool_call_grammar(

@@ -41,7 +41,10 @@ from sglang.srt.constrained.json_schema_validation import (
     UnsupportedJSONSchemaFeature,
     validate_xgrammar_json_schema,
 )
-from sglang.srt.constrained.utils import is_legacy_structural_tag
+from sglang.srt.constrained.utils import (
+    fill_json_whitespace_cap,
+    is_legacy_structural_tag,
+)
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -452,11 +455,17 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                     tags, structural_tag["triggers"]
                 )
                 new_tag.format.at_least_one = structural_tag.get("at_least_one", False)
+                legacy_cap = structural_tag.get("max_whitespace_cnt")
+                fill_json_whitespace_cap(
+                    new_tag,
+                    legacy_cap if legacy_cap is not None else self.max_whitespace_cnt,
+                )
                 ctx = self.grammar_compiler.compile_structural_tag(new_tag)
             else:
                 format_dict = structural_tag.get("format")
                 if isinstance(format_dict, dict):
                     self._sanitize_structural_format(format_dict)
+                    fill_json_whitespace_cap(format_dict, self.max_whitespace_cnt)
                     structural_tag["format"] = format_dict
                     key_string = json.dumps(structural_tag)
                 ctx = self.grammar_compiler.compile_structural_tag(key_string)

@@ -288,8 +288,12 @@ class Serving(msgspec.Struct):
     ] = False
     constrained_json_max_whitespace_cnt: A[
         Optional[int],
-        "(xgrammar backend only) Max consecutive whitespace chars allowed in JSON constrained output. None means unbounded.",
+        "(xgrammar backend only) Max consecutive whitespace chars allowed in JSON constrained output, including JSON in structural tags that set no cap of their own. None means unbounded.",
     ] = None
+    tool_call_max_whitespace_cnt: A[
+        int,
+        "(xgrammar backend only) Max consecutive whitespace chars allowed in the JSON of server-generated tool-call grammars, where unbounded whitespace can stall a call until max_tokens. A value <= 0 means unbounded.",
+    ] = 16
 
     # -------------------------------------------------------------------------
     # Dynamic batch tokenizer
