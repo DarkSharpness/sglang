@@ -39,43 +39,10 @@ from sglang.srt.function_call.core_types import (
 from sglang.srt.function_call.utils import (
     extract_types_from_schema,
     get_schema_properties,
+    resolve_local_schema_ref,
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _lookup_json_pointer(root: Any, ref: str) -> Any:
-    """Resolve a local JSON pointer such as "#/$defs/X" against root."""
-    node = root
-    for part in ref[1:].split("/")[1:]:
-        part = part.replace("~1", "/").replace("~0", "~")
-        if isinstance(node, dict):
-            node = node.get(part)
-        elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
-            node = node[int(part)]
-        else:
-            return None
-    return node
-
-
-def resolve_local_refs(schema: Any, root: Any, seen: tuple = ()) -> Any:
-    """Inline local $ref at the levels extract_types_from_schema reads,
-    the node itself and its anyOf/oneOf/allOf branches; cycles stop at the ref."""
-    if not isinstance(schema, dict):
-        return schema
-    ref = schema.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#") and ref not in seen:
-        target = _lookup_json_pointer(root, ref)
-        if isinstance(target, dict):
-            siblings = {k: v for k, v in schema.items() if k != "$ref"}
-            return resolve_local_refs({**target, **siblings}, root, seen + (ref,))
-    resolved = dict(schema)
-    for keyword in ("anyOf", "oneOf", "allOf"):
-        if isinstance(schema.get(keyword), list):
-            resolved[keyword] = [
-                resolve_local_refs(b, root, seen) for b in schema[keyword]
-            ]
-    return resolved
 
 
 # A string parameter whose whole value is one of these converts to null.
@@ -527,7 +494,7 @@ class Ernie5_5Detector(BaseFormatDetector):
         root = next(
             (t.function.parameters for t in tools if t.function.name == fname), None
         )
-        schema = resolve_local_refs(get_schema_properties(root).get(pname), root)
+        schema = resolve_local_schema_ref(get_schema_properties(root).get(pname), root)
         return extract_types_from_schema(schema)
 
     def structure_info(self) -> _GetInfoFunc:

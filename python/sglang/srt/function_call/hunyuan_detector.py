@@ -12,7 +12,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    get_schema_properties,
+    resolve_local_schema_ref,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -195,9 +198,12 @@ class HunyuanDetector(BaseFormatDetector):
             return {}
         for tool in tools:
             if tool.function.name == function_name:
-                if tool.function.parameters is None:
+                parameters = tool.function.parameters
+                if parameters is None:
                     return {}
-                return get_schema_properties(tool.function.parameters).get(arg_key, {})
+                arg_schema = get_schema_properties(parameters).get(arg_key, {})
+                resolved = resolve_local_schema_ref(arg_schema, parameters)
+                return resolved if isinstance(resolved, dict) else {}
         return {}
 
     @staticmethod

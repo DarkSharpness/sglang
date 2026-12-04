@@ -474,6 +474,62 @@ def get_schema_properties(schema: Any) -> Dict[str, Any]:
     return merged
 
 
+# Caps the ``$ref`` expansions of one resolve call, so reference DAGs such as
+# ``A = anyOf[B, B]``, ``B = anyOf[C, C]``, ... stay linear, not exponential.
+_MAX_REF_EXPANSIONS = 64
+_UNION_KEYWORDS = ("anyOf", "oneOf", "allOf")
+
+
+def _lookup_local_ref(root: Any, ref: str) -> Any:
+    """Resolve a local JSON pointer (``#``, ``#/$defs/X``, ``#/properties/x``)."""
+    if ref == "#":
+        return root
+    if not ref.startswith("#/"):
+        return None
+    parts = [
+        part.replace("~1", "/").replace("~0", "~")
+        for part in unquote(ref[2:]).split("/")
+    ]
+    return _resolve_json_pointer(root, parts)
+
+
+def resolve_local_schema_ref(schema: Any, root: Any) -> Any:
+    """Inline local ``$ref``s of ``schema`` against ``root`` where type
+    inference reads them: the node itself and its ``anyOf``/``oneOf``/``allOf``
+    branches. Deeper subschemas (``properties``, ``items``) are left as-is;
+    callers resolve them on demand when they descend. Sibling keywords of a
+    ``$ref`` override the target's. Cyclic, non-local, missing and
+    over-budget references stay unresolved. The input is never mutated."""
+    budget = [_MAX_REF_EXPANSIONS]
+    return _resolve_local_schema_ref(schema, root, (), budget)
+
+
+def _resolve_local_schema_ref(schema: Any, root: Any, seen: tuple, budget) -> Any:
+    if not isinstance(schema, dict):
+        return schema
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in seen and budget[0] > 0:
+        target = _lookup_local_ref(root, ref)
+        if isinstance(target, dict):
+            budget[0] -= 1
+            siblings = {k: v for k, v in schema.items() if k != "$ref"}
+            return _resolve_local_schema_ref(
+                {**target, **siblings}, root, seen + (ref,), budget
+            )
+    resolved = schema
+    for keyword in _UNION_KEYWORDS:
+        branches = schema.get(keyword)
+        if isinstance(branches, list):
+            new_branches = [
+                _resolve_local_schema_ref(b, root, seen, budget) for b in branches
+            ]
+            if any(n is not b for n, b in zip(new_branches, branches)):
+                if resolved is schema:
+                    resolved = dict(schema)
+                resolved[keyword] = new_branches
+    return resolved
+
+
 def _enum_value_types(values: list) -> Iterable[str]:
     for value in values:
         if value is None:

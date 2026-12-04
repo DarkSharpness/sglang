@@ -10,7 +10,10 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
-from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.function_call.utils import (
+    get_schema_properties,
+    resolve_local_schema_ref,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -274,7 +277,11 @@ class MinimaxM3Detector(BaseFormatDetector):
             return False
 
         tag = self._buffer[start + len(self.PARAM_START_PREFIX) : gt].strip()
-        param_schema = self._get_child_schema(self._current_function_schema, tag)
+        param_schema = self._get_child_schema(
+            self._current_function_schema,
+            tag,
+            root_schema=self._current_function_schema,
+        )
         rest = self._buffer[gt + 1 :]
         if self._is_untyped_schema(param_schema):
             # The value's first tag decides container vs scalar; if it has not
@@ -316,7 +323,9 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         self._current_param_buffer += self._buffer[:end]
         value = self._parse_parameter(
-            self._current_param_buffer, self._current_param_schema
+            self._current_param_buffer,
+            self._current_param_schema,
+            root_schema=self._current_function_schema,
         )
         self._append_stream_call(calls, json.dumps(value, ensure_ascii=False))
         self._buffer = self._buffer[end + len(end_token) :]
@@ -403,7 +412,23 @@ class MinimaxM3Detector(BaseFormatDetector):
         return None
 
     def _get_child_schema(
-        self, parent_schema: Any, child_tag: str, parent_value: Any = None
+        self,
+        parent_schema: Any,
+        child_tag: str,
+        parent_value: Any = None,
+        root_schema: Any = None,
+    ) -> Optional[Dict]:
+        # Local $refs (e.g. Pydantic "#/$defs/Model") resolve against the tool's
+        # parameters schema, one level at a time as the XML nests.
+        parent_schema = resolve_local_schema_ref(parent_schema, root_schema)
+        child_schema = self._get_raw_child_schema(
+            parent_schema, child_tag, parent_value
+        )
+        child_schema = resolve_local_schema_ref(child_schema, root_schema)
+        return child_schema if isinstance(child_schema, dict) else None
+
+    def _get_raw_child_schema(
+        self, parent_schema: Any, child_tag: str, parent_value: Any
     ) -> Optional[Dict]:
         if not isinstance(parent_schema, dict):
             return None
@@ -529,7 +554,15 @@ class MinimaxM3Detector(BaseFormatDetector):
 
         parent_value[child_tag] = child_value
 
-    def _parse_parameter(self, body: str, parameters_schema: Optional[Dict]) -> dict:
+    def _parse_parameter(
+        self,
+        body: str,
+        parameters_schema: Optional[Dict],
+        root_schema: Optional[Dict] = None,
+    ) -> dict:
+        if root_schema is None:
+            root_schema = parameters_schema
+        parameters_schema = resolve_local_schema_ref(parameters_schema, root_schema)
         if self._schema_has_type(
             parameters_schema, ("array",)
         ) and self._body_starts_with_item(body):
@@ -572,7 +605,10 @@ class MinimaxM3Detector(BaseFormatDetector):
                 if self._is_untyped_schema(parent_frame["schema"]):
                     self._infer_untyped_container(parent_frame, tag)
                 child_schema = self._get_child_schema(
-                    parent_frame["schema"], tag, parent_frame["value"]
+                    parent_frame["schema"],
+                    tag,
+                    parent_frame["value"],
+                    root_schema=root_schema,
                 )
 
                 if text or self._is_scalar_schema(child_schema):

@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
     convert_string_union_value,
     get_schema_properties,
     infer_type_from_json_schema,
+    resolve_local_schema_ref,
     safe_literal_eval,
 )
 
@@ -120,11 +121,14 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
             return param_value
 
-        param_type = self._get_param_type(param_config[param_name])
+        # A local $ref (e.g. a Pydantic "#/$defs/Model") carries no type of
+        # its own; resolve it so the declared type, not "string", applies.
+        param_schema = resolve_local_schema_ref(param_config[param_name], parameters)
+        param_type = self._get_param_type(param_schema)
         if param_type in ["string", "str", "text", "varchar", "char", "enum"]:
             return convert_string_union_value(
                 value=param_value,
-                schema=param_config[param_name],
+                schema=param_schema,
                 root_schema=parameters,
             )
         elif (
