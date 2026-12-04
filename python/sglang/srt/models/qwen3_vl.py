@@ -917,6 +917,9 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         else:
             pos_embeds = self.fast_pos_embed_interpolate_from_list(grid_thw_list)
         x += pos_embeds
+        # Release the position embeddings before the block loop; holding the
+        # reference keeps (num_patches x hidden) alive across all vision blocks.
+        del pos_embeds
 
         rotary_pos_emb_cos, rotary_pos_emb_sin = self.rot_pos_emb(grid_thw_list)
 
