@@ -356,6 +356,30 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 XGrammarGrammarBackend._sanitize_structural_format(tag)
 
     @staticmethod
+    def _iter_structural_format_schemas(node):
+        """Yield every JSON schema nested in a new-style structural tag format.
+
+        Walks all dict/list children generically so that container formats
+        (tag, sequence, or, dispatch, optional, repeat, ...) are covered without
+        enumerating them. The schema payload of a schema-bearing node is not
+        walked as format data.
+        """
+        if isinstance(node, list):
+            for item in node:
+                yield from XGrammarGrammarBackend._iter_structural_format_schemas(item)
+            return
+        if not isinstance(node, dict):
+            return
+        if node.get("type") in {"json_schema", "qwen_xml_parameter"}:
+            schema = node.get("json_schema")
+            if isinstance(schema, str):
+                schema = json.loads(schema)
+            yield schema
+            return
+        for value in node.values():
+            yield from XGrammarGrammarBackend._iter_structural_format_schemas(value)
+
+    @staticmethod
     def _sanitize_structural_tag_structures(structural_tag: Dict) -> None:
         for structure in structural_tag.get("structures", []):
             if structure.get("schema") is None:
@@ -453,6 +477,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 )
                 new_tag.format.at_least_one = structural_tag.get("at_least_one", False)
                 ctx = self.grammar_compiler.compile_structural_tag(new_tag)
+                nested_schemas = [s["schema"] for s in structural_tag["structures"]]
             else:
                 format_dict = structural_tag.get("format")
                 if isinstance(format_dict, dict):
@@ -460,7 +485,16 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                     structural_tag["format"] = format_dict
                     key_string = json.dumps(structural_tag)
                 ctx = self.grammar_compiler.compile_structural_tag(key_string)
-        except (RuntimeError, json.decoder.JSONDecodeError) as e:
+                nested_schemas = self._iter_structural_format_schemas(format_dict)
+            # Validate after compiling so malformed tags keep their compile
+            # error; XGrammar silently drops some keywords in nested schemas.
+            for schema in nested_schemas:
+                validate_xgrammar_json_schema(schema)
+        except (
+            RuntimeError,
+            UnsupportedJSONSchemaFeature,
+            json.decoder.JSONDecodeError,
+        ) as e:
             logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
             return InvalidGrammarObject(str(e))
         return self._from_context(
