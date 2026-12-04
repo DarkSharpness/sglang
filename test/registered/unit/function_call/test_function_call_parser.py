@@ -56,6 +56,18 @@ def _shared_tokenizer(path: str):
     return get_tokenizer(path)
 
 
+def _stream_chars_collect_args(detector, text, tools):
+    """Feed ``text`` one character at a time and concatenate the streamed
+    argument deltas per tool index."""
+    streamed = {}
+    for ch in text:
+        for call in detector.parse_streaming_increment(ch, tools).calls:
+            streamed[call.tool_index] = streamed.get(call.tool_index, "") + (
+                call.parameters or ""
+            )
+    return streamed
+
+
 class TestInklingDetector(unittest.TestCase):
     def setUp(self):
         self.tools = [
@@ -4494,6 +4506,39 @@ class TestJsonArrayParser(unittest.TestCase):
         total_calls = len(result1_2.calls) + len(result2_2.calls) + len(result3_2.calls)
         self.assertEqual(total_calls, 3, "Should have parsed exactly 3 tool calls")
 
+    def test_streaming_numbers_are_not_corrupted(self):
+        """A partial number must not be streamed before it is complete: e.g.
+        ``12`` followed by ``e-3`` re-serializes as ``0.012``, and the digit
+        already sent from the common prefix would yield ``1.012``."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="calc",
+                    parameters={
+                        "type": "object",
+                        "properties": {"x": {}, "y": {}, "z": {}},
+                    },
+                ),
+            )
+        ]
+        cases = [
+            '[{"name": "calc", "parameters": {"x": 12e-3}}]',
+            '[{"name": "calc", "parameters": {"x": 12E+3, "y": "a"}}]',
+            '[{"name": "calc", "parameters": {"x": -1.5e-7, "y": 42, "z": 3.25}}]',
+            '[{"name": "calc", "parameters": {"x": [1, 2.5e3, -7e-2], "y": 3}}]',
+            '[{"name": "calc", "parameters": {"x": 12e-3}}, '
+            '{"name": "calc", "parameters": {"y": 1e2, "z": "s"}}]',
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                streamed = _stream_chars_collect_args(JsonArrayParser(), text, tools)
+                expected = [call["parameters"] for call in json.loads(text)]
+                self.assertEqual(
+                    [json.loads(streamed[i]) for i in range(len(expected))],
+                    expected,
+                )
+
 
 class TestLfm2Detector(unittest.TestCase):
     """Tests for LFM2 (Liquid Foundation Model 2) function call detector."""
@@ -5828,6 +5873,18 @@ class TestQwen25Detector(unittest.TestCase):
                 ),
             ),
         ]
+
+    def test_streaming_scientific_notation_argument(self):
+        """Native JSON detectors share BaseFormatDetector's streaming path, so
+        an exponent arriving after the mantissa must not corrupt the value."""
+        text = (
+            '<tool_call>\n{"name": "get_current_weather", "arguments": '
+            '{"city": "NYC", "state": "NY", "unit": 12e-3}}\n</tool_call>'
+        )
+        streamed = _stream_chars_collect_args(self.detector, text, self.tools)
+        self.assertEqual(
+            json.loads(streamed[0]), {"city": "NYC", "state": "NY", "unit": 0.012}
+        )
 
     # -- Non-streaming tests --
 

@@ -172,6 +172,11 @@ class BaseFormatDetector(ABC):
             self._tool_indices = self._get_tool_indices(tools)
 
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
+        # Never parse an incomplete trailing number: its partial value can
+        # re-serialize differently once more digits arrive (e.g. ``12`` then
+        # ``12e-3`` -> ``0.012``), and digits already streamed from the common
+        # prefix cannot be retracted. Wait for a delimiter to complete it.
+        flags &= ~Allow.NUM
 
         try:
             try:
