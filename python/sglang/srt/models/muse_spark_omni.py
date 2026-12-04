@@ -245,17 +245,30 @@ class MuseSparkForConditionalGeneration(MuseSparkTextForCausalLM):
         self.model.audio_tower = AudioEncoder(config.audio_config)
         if config.audio_config.out_hidden_size != config.text_config.hidden_size:
             raise ValueError("audio out_hidden_size must match text hidden_size")
+        # The EPD preprocess hook runs per request; read processor_config.json
+        # once here so a stalled model filesystem cannot block request workers.
+        self._encoder_preprocess_config = (
+            self._make_encoder_preprocess_config() if self.encoder_only else None
+        )
+
+    def _make_encoder_preprocess_config(self):
+        from sglang.srt.multimodal.processors.muse_spark_omni import (
+            make_preprocess_config,
+        )
+
+        return make_preprocess_config(self.model.vision_tower.config)
 
     def preprocess_mm_for_encoder(self, mm_data, modality, config):
         from sglang.srt.multimodal.processors.muse_spark_omni import (
             build_encoder_inputs,
-            make_preprocess_config,
         )
 
+        if getattr(self, "_encoder_preprocess_config", None) is None:
+            self._encoder_preprocess_config = self._make_encoder_preprocess_config()
         return build_encoder_inputs(
             mm_data,
             modality,
-            make_preprocess_config(self.model.vision_tower.config),
+            self._encoder_preprocess_config,
             self.model.audio_tower.patch_size,
         )
 
