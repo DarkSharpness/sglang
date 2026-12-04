@@ -724,3 +724,117 @@ def strip_structural_tag_excludes(structural_tag: Any, tokens: Iterable[str]) ->
                 visit(getattr(node, key))
 
     visit(structural_tag)
+
+
+# XGrammar builtin structural tags that render tool calls in Qwen's XML style.
+QWEN_XML_STRUCTURAL_TAG_MODELS = frozenset({"qwen_3_coder", "qwen_3_5"})
+_QWEN_XML_CALL_BEGIN = "<tool_call>\n<function="
+_QWEN_XML_CALL_END = "\n</function>\n</tool_call>"
+_QWEN_XML_EMPTY_CALL_END = "</function>\n</tool_call>"
+_SCHEMA_COMBINATORS = (
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "if",
+    "$ref",
+    "dependentRequired",
+)
+
+
+def _schema_accepts_empty_object(schema: Any) -> bool:
+    if isinstance(schema, bool):
+        return schema
+    if not isinstance(schema, dict):
+        return False
+    try:
+        from jsonschema.validators import validator_for
+
+        return validator_for(schema)(schema).is_valid({})
+    except Exception:
+        return False
+
+
+def _qwen_xml_empty_call_kind(schema: Any) -> Optional[Literal["only", "optional"]]:
+    """Classify whether a tool schema accepts ``{}``.
+
+    ``"only"``: the schema accepts nothing but an empty object.
+    ``"optional"``: the schema accepts ``{}`` and possibly populated objects.
+    ``None``: ``{}`` is not a valid argument object.
+    """
+    if (
+        isinstance(schema, dict)
+        and not any(k in schema for k in _SCHEMA_COMBINATORS)
+        and schema.get("type", "object") == "object"
+        and not schema.get("required")
+        and (schema.get("minProperties") or 0) <= 0
+        and "properties" in schema
+        and not schema["properties"]
+        and not schema.get("patternProperties")
+        and schema.get("additionalProperties") in (None, False)
+    ):
+        return "only" if _schema_accepts_empty_object(schema) else None
+    if _schema_accepts_empty_object(schema):
+        return "optional"
+    return None
+
+
+def allow_qwen_xml_empty_tool_calls(structural_tag: Any) -> Any:
+    """Let zero-argument Qwen XML tool calls close right after the header, in place.
+
+    The Qwen XML chat template renders a call with no arguments as
+    ``<function=NAME>\\n</function>``, but xgrammar's builtin tag puts a
+    mandatory ``\\n`` at the start of the end marker, so the template's form
+    is rejected and the argument grammar only offers whitespace (spaces, tabs)
+    until the model emits a second newline. For tools whose schema accepts
+    ``{}``, rewrite the tag so the immediate close is legal. Tools whose schema
+    requires arguments are left untouched.
+    """
+    try:
+        from xgrammar.structural_tag import (
+            ConstStringFormat,
+            JSONSchemaFormat,
+            OptionalFormat,
+            OrFormat,
+            SequenceFormat,
+            TagFormat,
+        )
+    except ImportError:
+        return structural_tag
+
+    def visit(node: Any) -> None:
+        if isinstance(node, TagFormat):
+            content = node.content
+            if (
+                isinstance(node.begin, str)
+                and node.begin.startswith(_QWEN_XML_CALL_BEGIN)
+                and node.end == _QWEN_XML_CALL_END
+                and isinstance(content, JSONSchemaFormat)
+                and content.style == "qwen_xml"
+            ):
+                kind = _qwen_xml_empty_call_kind(content.json_schema)
+                if kind == "only":
+                    node.content = OptionalFormat(content=ConstStringFormat(value="\n"))
+                    node.end = _QWEN_XML_EMPTY_CALL_END
+                elif kind == "optional":
+                    node.content = OrFormat(
+                        elements=[
+                            SequenceFormat(
+                                elements=[content, ConstStringFormat(value="\n")]
+                            ),
+                            ConstStringFormat(value=""),
+                        ]
+                    )
+                    node.end = _QWEN_XML_EMPTY_CALL_END
+                return
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                visit(item)
+            return
+        fields = getattr(type(node), "model_fields", None)
+        if fields:
+            for name in fields:
+                visit(getattr(node, name))
+
+    visit(getattr(structural_tag, "format", structural_tag))
+    return structural_tag

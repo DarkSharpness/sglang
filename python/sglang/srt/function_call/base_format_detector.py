@@ -21,9 +21,11 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import (
+    QWEN_XML_STRUCTURAL_TAG_MODELS,
     _find_common_prefix,
     _is_complete_json,
     _partial_json_loads,
+    allow_qwen_xml_empty_tool_calls,
 )
 
 logger = logging.getLogger(__name__)
@@ -478,13 +480,16 @@ class BaseFormatDetector(ABC):
             if isinstance(tool_choice, ToolChoice)
             else tool_choice
         )
-        return get_model_structural_tag(
+        structural_tag = get_model_structural_tag(
             model=structural_tag_name,
             tools=converted_tools,
             tool_choice=converted_tool_choice,
             reasoning=thinking_mode,
             parallel_tool_calls=parallel_tool_calls,
         )
+        if structural_tag_name in QWEN_XML_STRUCTURAL_TAG_MODELS:
+            allow_qwen_xml_empty_tool_calls(structural_tag)
+        return structural_tag
 
     def get_auto_tool_call_structural_tag(
         self,
