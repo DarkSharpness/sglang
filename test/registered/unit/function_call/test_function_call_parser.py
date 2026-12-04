@@ -632,6 +632,79 @@ class TestPythonicDetector(unittest.TestCase):
             self.detector._buffer, "["
         )  # Opening bracket remains in buffer
 
+    def _stream(self, chunks):
+        """Stream chunks through the detector, then finish; return (text, calls)."""
+        normal_text, calls = "", []
+        for chunk in chunks:
+            for result in self.detector.parse_streaming_segments(chunk, self.tools):
+                normal_text += result.normal_text
+                calls.extend(result.calls)
+        result = self.detector.finish(self.tools)
+        normal_text += result.normal_text
+        calls.extend(result.calls)
+        self.assertEqual(self.detector._buffer, "")
+        return normal_text, calls
+
+    def test_parse_streaming_plain_text_starting_with_bracket(self):
+        """Text after "[" that cannot become "[name(" is sent as soon as that is clear."""
+        result = self.detector.parse_streaming_increment("[", self.tools)
+        self.assertEqual(result.normal_text, "")
+        result = self.detector.parse_streaming_increment("Note", self.tools)
+        self.assertEqual(result.normal_text, "")  # "[Note" may still be a call
+        result = self.detector.parse_streaming_increment(": hello", self.tools)
+        self.assertEqual(result.normal_text, "[Note: hello")
+        self.assertEqual(self.detector._buffer, "")
+        result = self.detector.parse_streaming_increment(" world", self.tools)
+        self.assertEqual(result.normal_text, " world")
+
+    def test_parse_streaming_unclosed_bracket_text_matches_non_streaming(self):
+        """An unclosed non-call "[" must not empty the streamed content."""
+        for chunks in (
+            ["[Note", " hello"],
+            ["[", "1, 2", " are numbers"],
+            ["[ see below"],
+            ["Intro ", "[", "Note"],  # ambiguous prefix released by finish()
+            ["[get_weather(location=", "'Paris'"],  # call cut off by the stream end
+        ):
+            with self.subTest(chunks=chunks):
+                self.detector = PythonicDetector()
+                text = "".join(chunks)
+                normal_text, calls = self._stream(chunks)
+                self.assertEqual(calls, [])
+                self.assertEqual(normal_text, text)
+                expected = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(expected.calls, [])
+                self.assertEqual(normal_text.strip(), expected.normal_text)
+
+    def test_parse_streaming_call_after_non_call_bracket(self):
+        """A call after an unclosed plain "[" is still parsed."""
+        normal_text, calls = self._stream(
+            ["[Note ", "[get_", "weather(location='Tokyo')]", " done"]
+        )
+        self.assertEqual(normal_text, "[Note  done")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(json.loads(calls[0].parameters), {"location": "Tokyo"})
+
+    def test_parse_streaming_call_split_after_bracket(self):
+        """A call split right after "[" or inside its name is still held and parsed."""
+        for chunks in (
+            ["[", "get_weather", "(location=", "'Paris')]"],
+            ["Sure: <|python_start|>[", "sea", "rch(query='x')]<|python_end|>"],
+        ):
+            with self.subTest(chunks=chunks):
+                self.detector = PythonicDetector()
+                normal_text, calls = self._stream(chunks)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(normal_text, "Sure: " if len(chunks) == 3 else "")
+
+    def test_finish_flushes_text_after_call(self):
+        self.detector.parse_streaming_increment(
+            "[get_weather(location='Tokyo')] bye", self.tools
+        )
+        self.assertEqual(self.detector.finish(self.tools).normal_text, " bye")
+        self.assertEqual(self.detector._buffer, "")
+
     def test_parse_streaming_nested_brackets(self):
         """Test parsing tool calls with nested brackets in arguments."""
         # Test with list argument containing nested brackets
@@ -1776,9 +1849,9 @@ class TestDeepSeekV32Detector(unittest.TestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(num_tool_call_chunks, 1)
 
@@ -1831,9 +1904,9 @@ class TestDeepSeekV32Detector(unittest.TestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(num_tool_call_chunks, 1)
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -1924,9 +1997,9 @@ class TestDeepSeekV32Detector(unittest.TestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         # Verify that the no-parameter function was correctly parsed
         self.assertEqual(
@@ -1984,9 +2057,9 @@ class TestDeepSeekV32Detector(unittest.TestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         # Should still parse correctly even with whitespace-only content
         self.assertEqual(
@@ -5324,9 +5397,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "manage_user_memory")
@@ -5366,9 +5439,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(accumulated_text, "I'll help you.")
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5406,9 +5479,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "manage_user_memory")
@@ -5445,9 +5518,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
@@ -5482,9 +5555,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         # Should have name but incomplete parameters
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5520,9 +5593,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(accumulated_text, "I'll remember that.")
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5565,9 +5638,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(len(tool_calls_by_index), 1)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
@@ -5615,9 +5688,9 @@ function call<|role_sep|>
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(accumulated_text, "I'll help you.")
         self.assertEqual(len(tool_calls_by_index), 1)
@@ -5869,9 +5942,9 @@ class TestQwen25Detector(unittest.TestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
         return tool_calls_by_index
 
     def test_streaming_multiple_tool_calls(self):
@@ -6126,9 +6199,9 @@ class TestGemma4Detector(CustomTestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
         return normal_text, tool_calls_by_index
 
     def test_null_and_exponent_values_round_trip(self):
@@ -6209,9 +6282,9 @@ class TestGemma4Detector(CustomTestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
 
         self.assertEqual(len(tool_calls_by_index), 2)
         self.assertEqual(tool_calls_by_index[0]["name"], "get_weather")
@@ -6295,9 +6368,9 @@ class TestGemma4Detector(CustomTestCase):
                     if call.name:
                         tool_calls_by_index[call.tool_index]["name"] = call.name
                     if call.parameters:
-                        tool_calls_by_index[call.tool_index]["parameters"] += (
-                            call.parameters
-                        )
+                        tool_calls_by_index[call.tool_index][
+                            "parameters"
+                        ] += call.parameters
         self.assertIn("Hello!", normal_text)
         self.assertIn("Let me also check", normal_text)
         self.assertEqual(len(tool_calls_by_index), 2)

@@ -38,6 +38,10 @@ class PythonicDetector(BaseFormatDetector):
             r"\[([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s)?\),\s*)*([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s*)?\)\s*)+\]",
             re.DOTALL,
         )
+        # What a buffer starting at "[" must look like to still become a call
+        # list: "[", "[name" or "[name(<anything>". Name syntax follows
+        # tool_call_regex; anything else is plain text.
+        self._call_prefix_regex = re.compile(r"\[(?:[a-zA-Z]\w*(?:\(.*)?)?", re.DOTALL)
 
     @staticmethod
     def _text_strip(text: str) -> str:
@@ -185,7 +189,14 @@ class PythonicDetector(BaseFormatDetector):
         # Strip special tokens from entire buffer and handle partial tokens
         stripped_buffer, held_back = self._strip_and_split_buffer(self._buffer)
 
+        # Skip each "[" whose text can no longer become "[name(...": it is
+        # plain text, and holding it until a "]" that may never come would
+        # drop it from the stream.
         start = stripped_buffer.find("[")
+        while start != -1 and not self._call_prefix_regex.fullmatch(
+            stripped_buffer, start
+        ):
+            start = stripped_buffer.find("[", start + 1)
 
         if start == -1:
             # No tool call bracket found
@@ -219,6 +230,13 @@ class PythonicDetector(BaseFormatDetector):
 
         # Otherwise, we're still accumulating a potential tool call
         return StreamingParseResult(normal_text="")
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        # The stream is over, so a held "[" prefix ("[Note", or a call cut
+        # off before its "]") can no longer close; send it as text, as
+        # detect_and_parse does for the non-streaming response.
+        normal_text, self._buffer = self._text_strip(self._buffer), ""
+        return StreamingParseResult(normal_text=normal_text)
 
     def _get_parameter_value(self, val):
         if isinstance(val, ast.Constant):
