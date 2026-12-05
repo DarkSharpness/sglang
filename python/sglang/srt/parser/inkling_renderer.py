@@ -108,7 +108,8 @@ def render_inkling_messages(
     tool_call_author_name_mode: str = "tool_name",
 ) -> list[int]:
     """Media parts emit one placeholder each; Inkling samples its own assistant header.
-    The tool-choice instruction joins the first system message."""
+    The tool-choice instruction joins the first system message, except on inkling2,
+    where it follows the history as its own system message."""
     check_tool_call_author_name_mode(tool_call_author_name_mode, spec=spec)
     if tool_call_author_name_mode == "drop_name":
         messages = _drop_assistant_names(messages)
@@ -129,7 +130,11 @@ def render_inkling_messages(
         instruction = _tool_choice_instruction(
             tool_choice=tool_choice, parallel_tool_calls=parallel_tool_calls
         )
-        if instruction is not None:
+        if instruction is not None and spec == "inkling2":
+            # A trailing system message keeps the history a stable prefix when the
+            # tool policy changes between turns, so the radix cache can reuse it.
+            chat_messages.append({"role": "system", "content": instruction})
+        elif instruction is not None:
             chat_messages[0] = _with_appended_text(
                 message=chat_messages[0], text=instruction
             )

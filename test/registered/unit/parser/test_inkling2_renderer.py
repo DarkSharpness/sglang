@@ -462,3 +462,92 @@ def test_parses_a_tool_call_with_an_anonymous_header(per_token):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+_DIRECTIVE_CHOICES = [
+    ("auto", True),
+    ("auto", False),
+    ("required", True),
+    ("required", False),
+    ({"type": "function", "function": {"name": "weather"}}, True),
+]
+
+
+@pytest.mark.parametrize("leading_system", [True, False])
+def test_tool_choice_change_preserves_history_prefix(leading_system):
+    """inkling2 puts the tool-choice directive after the history, so changing the
+    tool policy between turns keeps the earlier prompt a radix-cache prefix."""
+    first_turn = [{"role": "system", "content": "Be terse."}] * leading_system + [
+        {"role": "user", "content": "Weather in SF?"}
+    ]
+    followup = first_turn + [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "weather", "arguments": '{"city":"SF"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "sunny"},
+    ]
+
+    def render(messages, tool_choice, parallel_tool_calls):
+        return render_inkling_messages(
+            messages,
+            tools=[_WEATHER_TOOL],
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            spec="inkling2",
+        )
+
+    auto_first = render(first_turn, "auto", True)
+    for tool_choice, parallel in _DIRECTIVE_CHOICES:
+        for messages in (first_turn, followup):
+            prompt = render(messages, tool_choice, parallel)
+            assert prompt[: len(auto_first)] == auto_first, (tool_choice, parallel)
+    assert render(first_turn, "required", True) != auto_first
+
+
+@pytest.mark.parametrize("leading_system", [True, False])
+def test_tool_choice_directive_is_a_trailing_system_message(leading_system):
+    system = [{"role": "system", "content": "Be terse."}] * leading_system
+    user = [{"role": "user", "content": "Weather in SF?"}]
+    auto = render_inkling_messages(
+        system + user, tools=[_WEATHER_TOOL], spec="inkling2"
+    )
+    required = render_inkling_messages(
+        system + user, tools=[_WEATHER_TOOL], tool_choice="required", spec="inkling2"
+    )
+    assert required == auto + _ids(
+        "<|message_system|>",
+        "<|content_text|>",
+        "Call at least one of the provided functions in your next response.",
+        "<|end_message|>",
+    )
+
+
+def test_legacy_inkling_keeps_the_inline_tool_choice_directive():
+    messages = [
+        {"role": "system", "content": "Be terse."},
+        {"role": "user", "content": "Weather in SF?"},
+    ]
+    required = render_inkling_messages(
+        messages, tools=[_WEATHER_TOOL], tool_choice="required", spec="inkling"
+    )
+    inline = render_inkling_messages(
+        [
+            {
+                "role": "system",
+                "content": "Be terse.\n\nCall at least one of the provided "
+                "functions in your next response.",
+            },
+            messages[1],
+        ],
+        tools=[_WEATHER_TOOL],
+        spec="inkling",
+    )
+    assert required == inline
