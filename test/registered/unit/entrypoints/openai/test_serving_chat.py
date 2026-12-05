@@ -4254,6 +4254,120 @@ class ServingChatTestCase(CustomTestCase):
                     for choice in chunk.get("choices", []):
                         self.assertIsNone(choice["delta"].get("reasoning_content"))
 
+    _QWEN3_QUOTED_CALL = (
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+
+    def _qwen3_auto_tools_request(self, stream: bool) -> ChatCompletionRequest:
+        self.chat.reasoning_parser = "qwen3"
+        self.chat.tool_call_parser = "qwen3_coder"
+        self.template_manager.force_reasoning = False
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    },
+                }
+            ],
+            tool_choice="auto",
+            separate_reasoning=True,
+            stream=stream,
+        )
+        request._output_unconstrained = True
+        return request
+
+    def _qwen3_output(self, text: str, finished: bool) -> dict:
+        ret = _spec_result(0)
+        ret["text"] = text
+        if not finished:
+            ret["meta_info"]["finish_reason"] = None
+        return ret
+
+    def test_qwen3_quoted_tool_markup_in_reasoning_is_not_a_call(self):
+        """Tool markup quoted inside the think block, which a later </think>
+        closes, stays reasoning instead of becoming a call."""
+        text = f"<think>The format is {self._QWEN3_QUOTED_CALL}.</think>Use it."
+        request = self._qwen3_auto_tools_request(stream=False)
+        message = (
+            self.chat._build_chat_response(
+                request, [self._qwen3_output(text, True)], created=123
+            )
+            .choices[0]
+            .message
+        )
+        self.assertFalse(message.tool_calls)
+        self.assertEqual(message.content, "Use it.")
+        self.assertEqual(
+            message.reasoning_content, f"The format is {self._QWEN3_QUOTED_CALL}."
+        )
+
+        request = self._qwen3_auto_tools_request(stream=True)
+        cut = text.index("<parameter")
+
+        async def generate():
+            for end, finished in ((cut, False), (len(text), True)):
+                yield self._qwen3_output(text[:end], finished)
+
+        self.tm.generate_request.return_value = generate()
+        chunks = self._parse_chunks(self._run_chat_stream(None, request))
+        deltas = [c["choices"][0]["delta"] for c in chunks if c.get("choices")]
+        self.assertFalse(any(d.get("tool_calls") for d in deltas))
+        self.assertEqual("".join(d.get("content") or "" for d in deltas), "Use it.")
+        self.assertEqual(
+            "".join(d.get("reasoning_content") or "" for d in deltas),
+            f"The format is {self._QWEN3_QUOTED_CALL}.",
+        )
+
+    def test_qwen3_implicit_tool_call_without_think_end_is_a_call(self):
+        """A call opened inside reasoning that never closes it is still a call."""
+        text = f"<think>I should look it up.\n{self._QWEN3_QUOTED_CALL}"
+        request = self._qwen3_auto_tools_request(stream=False)
+        message = (
+            self.chat._build_chat_response(
+                request, [self._qwen3_output(text, True)], created=123
+            )
+            .choices[0]
+            .message
+        )
+        self.assertEqual(len(message.tool_calls), 1)
+        self.assertEqual(message.tool_calls[0].function.name, "get_weather")
+        self.assertEqual(message.reasoning_content, "I should look it up.\n")
+
+        request = self._qwen3_auto_tools_request(stream=True)
+        cut = text.index("<parameter")
+
+        async def generate():
+            for end, finished in ((cut, False), (len(text), True)):
+                yield self._qwen3_output(text[:end], finished)
+
+        self.tm.generate_request.return_value = generate()
+        chunks = self._parse_chunks(self._run_chat_stream(None, request))
+        calls = [
+            call
+            for c in chunks
+            if c.get("choices")
+            for call in c["choices"][0]["delta"].get("tool_calls") or []
+        ]
+        self.assertEqual(
+            [
+                call["function"].get("name")
+                for call in calls
+                if call["function"].get("name")
+            ],
+            ["get_weather"],
+        )
+        arguments = "".join(call["function"].get("arguments") or "" for call in calls)
+        self.assertEqual(json.loads(arguments), {"city": "Paris"})
+
     def test_empty_reasoning_is_null_for_non_k2_parser(self):
         """A non-K2 parser that finds no reasoning reports reasoning_content as None, not ''."""
         self.chat.reasoning_parser = "qwen3"

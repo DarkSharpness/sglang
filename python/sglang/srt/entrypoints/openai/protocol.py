@@ -974,6 +974,9 @@ class ChatCompletionRequest(PDRoutingFields):
     # Whether ``tools`` are the only tools the rendered prompt shows, so a call
     # to any other tool is dropped rather than returned.
     _drops_unlisted_tool_calls: bool = PrivateAttr(default=False)
+    # Whether no grammar constrains the output, so nothing but the parser decides
+    # where reasoning ends.
+    _output_unconstrained: bool = PrivateAttr(default=False)
     tool_choice: Union[ToolChoice, Literal["auto", "required", "none"]] = Field(
         default="auto", examples=["none"]
     )  # noqa

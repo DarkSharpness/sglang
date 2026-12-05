@@ -248,12 +248,32 @@ class Qwen3CoderDetector(BaseFormatDetector):
             if start_idx == -1:
                 start_idx = text.find(self.tool_call_prefix)
             normal_text = text[:start_idx] if start_idx > 0 else ""
+            # Text between and after closed calls is content, as streaming emits it.
+            normal_text += self._text_between_calls(text, start_idx)
 
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
             return StreamingParseResult(normal_text=text)
+
+    def _text_between_calls(self, text: str, start_idx: int) -> str:
+        """Non-whitespace text outside the closed tool calls after `start_idx`,
+        up to an unclosed call."""
+        if start_idx < 0:
+            return ""
+        pieces = []
+        pos = start_idx
+        for match in self.tool_call_regex.finditer(text, start_idx):
+            pieces.append(text[pos : match.start()])
+            pos = match.end()
+        if pos == start_idx:
+            return ""
+        tail = text[pos:]
+        open_idx = tail.find(self.tool_call_start_token)
+        pieces.append(tail if open_idx == -1 else tail[:open_idx])
+        between = "".join(pieces)
+        return between if between.strip() else ""
 
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]

@@ -1015,6 +1015,17 @@ class OpenAIServingChat(OpenAIServingBase):
             return detector.parses_without_tools()
         return request.tool_choice != "none"
 
+    def _defers_reasoning_tool_start(self, request: ChatCompletionRequest) -> bool:
+        """Whether a tool-call marker inside reasoning waits for the think end
+        before it counts as a call: with automatic tool choice the model may
+        only quote the markup. A grammar would end reasoning at the marker
+        instead, so this holds only for unconstrained output."""
+        return (
+            request.tool_choice == "auto"
+            and request._output_unconstrained
+            and self._tool_call_parsing_active(request)
+        )
+
     @staticmethod
     def _answer_started(reasoning_parser: ReasoningParser | None) -> bool:
         """Whether the output opened the answer that the template's grammar
@@ -1388,6 +1399,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     processed_messages.message_start_tool_call_constraint
                 ),
             )
+        final_sampling_params = adapted_request.sampling_params or {}
+        request._output_unconstrained = not any(
+            final_sampling_params.get(key)
+            for key in ("json_schema", "regex", "ebnf", "structural_tag")
+        )
         return adapted_request, request
 
     def _set_response_parser_context(
@@ -3049,6 +3065,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         request=request,
                         tokenizer=self.tokenizer_manager.tokenizer,
                         tool_call_parser_active=self._tool_call_parsing_active(request),
+                        defer_tool_start=self._defers_reasoning_tool_start(request),
                     )
                     reasoning_text, text = parser.parse_non_stream(text)
                     answer_started = self._answer_started(parser)
@@ -3458,6 +3475,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 request,
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=self._tool_call_parsing_active(request),
+                defer_tool_start=self._defers_reasoning_tool_start(request),
             )
         reasoning_parser = reasoning_parser_dict[index]
         reasoning_text, normal_text = reasoning_parser.parse_stream_chunk(delta)

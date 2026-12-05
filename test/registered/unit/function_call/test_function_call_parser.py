@@ -2318,6 +2318,29 @@ class TestQwen3CoderDetector(unittest.TestCase):
         self.assertEqual(params2["query"], "SELECT * FROM users")
         self.assertEqual(params2["dry_run"], True)
 
+    def test_text_after_tool_call_is_kept(self):
+        """Text after a closed call is content one-shot, as streaming emits it."""
+        call = (
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>Paris</parameter>\n</function>\n</tool_call>"
+        )
+        result = self.detector.detect_and_parse(
+            f"Checking.\n{call}\nI will report back.", self.tools
+        )
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.normal_text, "Checking.\n\nI will report back.")
+
+        # Whitespace alone between or after calls adds nothing.
+        result = self.detector.detect_and_parse(f"{call}\n{call}\n", self.tools)
+        self.assertEqual(len(result.calls), 2)
+        self.assertEqual(result.normal_text, "")
+
+        # An unclosed trailing call is not content.
+        result = self.detector.detect_and_parse(
+            f"{call} done <tool_call>\n<function=get_current", self.tools
+        )
+        self.assertEqual(result.normal_text, " done ")
+
     # ==================== Streaming Tests ====================
 
     def test_streaming_single_tool_call(self):

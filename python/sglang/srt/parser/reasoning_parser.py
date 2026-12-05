@@ -81,6 +81,7 @@ class BaseReasoningFormatDetector:
         reasoning_default: str = "always",
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
+        defer_tool_start: bool = False,
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
@@ -89,6 +90,12 @@ class BaseReasoningFormatDetector:
         # Only a tool_start_token that begins a line interrupts reasoning, so
         # the model mentioning the tag mid-sentence does not end the block.
         self.tool_start_at_line_start = tool_start_at_line_start
+        # A tool_start_token inside reasoning may only quote markup: hold it until
+        # the think end (it stays reasoning) or the end of output (it is a call).
+        # Only for output no grammar constrains, which would end reasoning there.
+        self.defer_tool_start = bool(tool_start_token) and defer_tool_start
+        # Offset in _buffer of the held tool_start_token, or -1.
+        self._deferred_tool_start = -1
         self.force_reasoning = force_reasoning
         self._in_reasoning = force_reasoning
         self.stream_reasoning = stream_reasoning
@@ -188,6 +195,9 @@ class BaseReasoningFormatDetector:
             # Check for tool_start_token interruption. A marker before the think end
             # still ends the block: streaming and the grammar cannot see that end yet.
             tool_idx = self._find_tool_start(processed_text)
+            if self.defer_tool_start and end_idx != -1:
+                # The think end comes later, so the marker was quoted reasoning.
+                tool_idx = -1
             if tool_idx != -1 and (end_idx == -1 or tool_idx < end_idx):
                 reasoning_text = processed_text[:tool_idx]
                 # Preserve tool_start_token in normal text
@@ -236,6 +246,9 @@ class BaseReasoningFormatDetector:
         self._buffer += new_text
         current_text = self._buffer
 
+        if self._deferred_tool_start != -1:
+            return self._resolve_deferred_tool_start()
+
         think_start_text = self.think_start_token + self.think_start_self_label
 
         # If the current text is a prefix of the think token, keep buffering
@@ -265,7 +278,9 @@ class BaseReasoningFormatDetector:
 
         # Handle end of reasoning block; an earlier tool_start_token ends it instead,
         # as it does when the two arrive in separate chunks.
-        if end_idx != -1 and (tool_idx == -1 or end_idx < tool_idx):
+        if end_idx != -1 and (
+            tool_idx == -1 or end_idx < tool_idx or self.defer_tool_start
+        ):
             reasoning_text = current_text[:end_idx]
 
             self._buffer = ""
@@ -279,6 +294,15 @@ class BaseReasoningFormatDetector:
         # Continue with reasoning content
         if self._in_reasoning:
             # Check for tool_start_token interruption
+            if tool_idx != -1 and self.defer_tool_start:
+                if self.stream_reasoning:
+                    reasoning_text = current_text[:tool_idx]
+                    self._buffer = current_text[tool_idx:]
+                    self._deferred_tool_start = 0
+                    return StreamingParseResult(reasoning_text=reasoning_text)
+                self._buffer = current_text
+                self._deferred_tool_start = tool_idx
+                return StreamingParseResult()
             if tool_idx != -1:
                 reasoning_text = current_text[:tool_idx]
                 # Preserve tool_start_token in normal text
@@ -314,6 +338,21 @@ class BaseReasoningFormatDetector:
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult()
+
+    def _resolve_deferred_tool_start(self) -> StreamingParseResult:
+        """Release a held tool_start_token as reasoning once the think end
+        arrives; until then keep holding it."""
+        end_idx = self._buffer.find(self.think_end_token, self._deferred_tool_start)
+        if end_idx == -1:
+            return StreamingParseResult()
+        reasoning_text = self._buffer[:end_idx]
+        normal_text = self._buffer[end_idx + len(self.think_end_token) :]
+        self._buffer = ""
+        self._deferred_tool_start = -1
+        self._in_reasoning = False
+        return StreamingParseResult(
+            normal_text=normal_text, reasoning_text=reasoning_text
+        )
 
     def _strip_leading_think_start(self, text: str) -> str:
         think_start_text = self.think_start_token + self.think_start_self_label
@@ -351,6 +390,18 @@ class BaseReasoningFormatDetector:
         (e.g. max_tokens cut it short), instead of dropping it: the whole block under
         stream_reasoning=False, the held-back token suffix under stream_reasoning=True.
         force_nonempty_content emits it as normal_text, else as reasoning_text."""
+        if self._deferred_tool_start != -1:
+            # Output ended without the think end: the held marker opened a call.
+            split = self._deferred_tool_start
+            reasoning_text = self._strip_leading_think_start(self._buffer[:split])
+            normal_text = self._buffer[split:]
+            self._buffer = ""
+            self._deferred_tool_start = -1
+            self._in_reasoning = False
+            return StreamingParseResult(
+                normal_text=normal_text, reasoning_text=reasoning_text
+            )
+
         if not self._in_reasoning:
             # Same as the reasoning-side flush below: a held-back slice that never
             # became a token is content.
@@ -587,6 +638,9 @@ class Qwen3Detector(BaseReasoningFormatDetector):
     Args:
         stream_reasoning (bool): If False, accumulates reasoning content until the end tag.
             If True, streams reasoning content as it arrives.
+        defer_tool_start (bool): If True, a ``<tool_call>`` inside the think block
+            ends it only when ``</think>`` never follows; a later ``</think>`` keeps
+            it as reasoning (a quoted example, not a call).
     """
 
     def __init__(
@@ -596,6 +650,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        defer_tool_start: bool = False,
     ):
         think_excluded_tokens = [
             "<tool_call>",
@@ -617,6 +672,7 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             thinks_internally=True,
             reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
+            defer_tool_start=defer_tool_start,
         )
 
 
@@ -2541,6 +2597,7 @@ class ReasoningParser:
         tokenizer=None,
         tool_call_parser_active: bool = False,
         prefix: str | None = None,
+        defer_tool_start: bool = False,
     ):
         if not model_type:
             raise ValueError("Model type must be specified")
@@ -2625,6 +2682,12 @@ class ReasoningParser:
             sig = inspect.signature(detector_class)
             if "tool_call_parser_active" in sig.parameters:
                 kwargs["tool_call_parser_active"] = True
+
+        if (
+            defer_tool_start
+            and "defer_tool_start" in inspect.signature(detector_class).parameters
+        ):
+            kwargs["defer_tool_start"] = True
 
         if prefix is None:
             prefix = getattr(request, "_response_parser_prefix", "")

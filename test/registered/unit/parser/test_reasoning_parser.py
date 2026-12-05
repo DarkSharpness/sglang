@@ -1053,6 +1053,83 @@ class TestStreamingChunkSizeInvariance(CustomTestCase):
             ("thinking", f"{tool_call}</think>answer"),
         )
 
+    def _deferring_qwen3(self, **kwargs):
+        return lambda: Qwen3Detector(defer_tool_start=True, **kwargs)
+
+    def test_deferred_quoted_tool_markup_stays_reasoning(self):
+        """With deferral, tool markup quoted inside the think block stays
+        reasoning when the think end follows, at every chunk width and one-shot."""
+        tool_call = (
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        text = f"<think>e.g. {tool_call} is the format</think>answer"
+        expected = (f"e.g. {tool_call} is the format", "answer")
+        for stream_reasoning in (True, False):
+            with self.subTest(stream_reasoning=stream_reasoning):
+                self._assert_invariant(
+                    self._deferring_qwen3(stream_reasoning=stream_reasoning),
+                    text,
+                    expected,
+                )
+
+    def test_deferred_implicit_call_at_eof_is_content(self):
+        """A marker with no later think end is a genuine implicit call; the held
+        markup reaches the tool parser as content when the output ends."""
+        tool_call = '<tool_call>{"x":1}</tool_call>'
+        for stream_reasoning in (True, False):
+            with self.subTest(stream_reasoning=stream_reasoning):
+                self._assert_invariant(
+                    self._deferring_qwen3(stream_reasoning=stream_reasoning),
+                    f"<think>thinking\n{tool_call}",
+                    ("thinking\n", tool_call),
+                )
+
+    def test_deferred_quoted_example_then_real_call(self):
+        """A quoted example before the think end stays reasoning; the call after
+        it is content."""
+        example = '<tool_call>{"x":0}</tool_call>'
+        call = '<tool_call>{"x":1}</tool_call>'
+        self._assert_invariant(
+            self._deferring_qwen3(),
+            f"<think>like {example}</think>\n{call}",
+            (f"like {example}", f"\n{call}"),
+        )
+
+    def test_deferred_forced_reasoning_without_think_start(self):
+        """The prompt opened the think block; the quoted markup still waits."""
+        tool_call = '<tool_call>{"x":1}</tool_call>'
+        self._assert_invariant(
+            self._deferring_qwen3(force_reasoning=True),
+            f"r {tool_call} r</think>done",
+            (f"r {tool_call} r", "done"),
+        )
+
+    def test_deferred_streaming_holds_markup_until_resolved(self):
+        """Nothing of the held span is emitted before the think end arrives."""
+        detector = Qwen3Detector(defer_tool_start=True)
+        first = detector.parse_streaming_increment("<think>a <tool_call>{")
+        self.assertEqual((first.reasoning_text, first.normal_text), ("a ", ""))
+        held = detector.parse_streaming_increment('"x":1}</tool_call> b')
+        self.assertEqual((held.reasoning_text, held.normal_text), ("", ""))
+        done = detector.parse_streaming_increment("</think>ok")
+        self.assertEqual(
+            (done.reasoning_text, done.normal_text),
+            ('<tool_call>{"x":1}</tool_call> b', "ok"),
+        )
+        self.assertEqual(
+            (detector.finish().reasoning_text, detector.finish().normal_text),
+            ("", ""),
+        )
+
+    def test_reasoning_parser_passes_defer_tool_start(self):
+        self.assertTrue(
+            ReasoningParser("qwen3", defer_tool_start=True).detector.defer_tool_start
+        )
+        self.assertFalse(ReasoningParser("qwen3").detector.defer_tool_start)
+        # Detectors without the option ignore it.
+        ReasoningParser("deepseek-r1", defer_tool_start=True)
+
     def test_text_before_think_token_is_chunk_dependent(self):
         """Accepted divergence, inherited from main: text before `<think>` lands
         in reasoning or content depending on where the chunk boundary falls."""
