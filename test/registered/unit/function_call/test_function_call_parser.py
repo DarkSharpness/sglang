@@ -2756,6 +2756,134 @@ null
         result = self.detector.detect_and_parse(text, self.tools)
         self.assertIsInstance(result, StreamingParseResult)
 
+    # ==================== Literal </parameter> Tests ====================
+
+    def _parse_all_modes(self, text, tools=None):
+        """Yield (mode, arguments of every call) for one-shot and streaming."""
+        tools = self.tools if tools is None else tools
+        one_shot = Qwen3CoderDetector().detect_and_parse(text, tools).calls
+        yield "one-shot", [json.loads(call.parameters) for call in one_shot]
+        for chunk_size in (1, 2, 3, 5, 7, 13, len(text)):
+            detector = Qwen3CoderDetector()
+            calls = []
+            for offset in range(0, len(text), chunk_size):
+                calls.extend(
+                    detector.parse_streaming_increment(
+                        text[offset : offset + chunk_size], tools
+                    ).calls
+                )
+            calls.extend(detector.finish(tools).calls)
+            per_tool = {}
+            for call in calls:
+                per_tool.setdefault(call.tool_index, "")
+                per_tool[call.tool_index] += call.parameters or ""
+            yield (
+                f"stream/{chunk_size}",
+                [json.loads(per_tool[idx]) for idx in sorted(per_tool)],
+            )
+
+    def _assert_all_modes(self, text, expected, tools=None):
+        for mode, arguments in self._parse_all_modes(text, tools):
+            with self.subTest(mode=mode):
+                self.assertEqual(arguments, expected)
+
+    def test_literal_parameter_close_inside_value(self):
+        """A </parameter> not followed by a structural tag is value content."""
+        values = [
+            "alpha </parameter> beta",
+            "<param>x</param>\n<foo></parameter></foo>",
+            'print("</parameter>")\nprint("done")',
+            "a</parameter>\nb</parameter>c",
+            "ends with </parameter>x",
+        ]
+        for value in values:
+            with self.subTest(value=value):
+                text = (
+                    "<tool_call>\n<function=sql_interpreter>\n"
+                    f"<parameter=query>\n{value}\n</parameter>\n"
+                    "</function>\n</tool_call>"
+                )
+                self._assert_all_modes(text, [{"query": value}])
+
+    def test_literal_parameter_close_with_following_parameter(self):
+        """The structural close before the next parameter still ends the value."""
+        text = (
+            "<tool_call>\n<function=get_current_weather>\n"
+            "<parameter=location>\nA </parameter> B\n</parameter>\n"
+            "<parameter=unit>\ncelsius\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n"
+            "</function>\n</tool_call>\n"
+            "<tool_call>\n<function=sql_interpreter>\n"
+            "<parameter=query>\nx</parameter>y\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        self._assert_all_modes(
+            text,
+            [
+                {"location": "A </parameter> B", "unit": "celsius", "days": 3},
+                {"query": "x</parameter>y"},
+            ],
+        )
+
+    def test_structural_close_directly_before_function_end(self):
+        """Close tags followed by </function> or </tool_call> stay structural."""
+        text = (
+            "<tool_call><function=sql_interpreter><parameter=query>q</parameter>"
+            "</function></tool_call>"
+        )
+        self._assert_all_modes(text, [{"query": "q"}])
+
+        # No </function>: streaming emits the parameter but never closes "}".
+        text = (
+            "<tool_call>\n<function=sql_interpreter>\n<parameter=query>\nq\n"
+            "</parameter>\n \t\n</tool_call>"
+        )
+        calls = Qwen3CoderDetector().detect_and_parse(text, self.tools).calls
+        self.assertEqual(json.loads(calls[0].parameters), {"query": "q"})
+        detector = Qwen3CoderDetector()
+        calls = []
+        for char in text:
+            calls += detector.parse_streaming_increment(char, self.tools).calls
+        self.assertEqual("".join(c.parameters for c in calls), '{"query": "q"')
+
+    def test_streaming_holds_trailing_close_until_classified(self):
+        """A trailing </parameter> is not emitted before its follower arrives."""
+        detector = Qwen3CoderDetector()
+        prefix = (
+            "<tool_call>\n<function=sql_interpreter>\n"
+            "<parameter=query>\nalpha </parameter>"
+        )
+        calls = detector.parse_streaming_increment(prefix, self.tools).calls
+        self.assertEqual("".join(c.parameters for c in calls), "")
+        calls += detector.parse_streaming_increment(" beta\n</par", self.tools).calls
+        calls += detector.parse_streaming_increment("ameter>\n", self.tools).calls
+        self.assertEqual("".join(c.parameters for c in calls), "")
+        calls += detector.parse_streaming_increment("</function>", self.tools).calls
+        self.assertEqual(
+            json.loads("".join(c.parameters for c in calls)),
+            {"query": "alpha </parameter> beta"},
+        )
+
+    def test_streaming_finish_flushes_parameter_closed_at_stream_end(self):
+        """A stream cut right after </parameter> still yields that parameter."""
+        detector = Qwen3CoderDetector()
+        text = (
+            "<tool_call>\n<function=sql_interpreter>\n"
+            "<parameter=query>\nselect 1\n</parameter>\n"
+        )
+        calls = detector.parse_streaming_increment(text, self.tools).calls
+        calls += detector.finish(self.tools).calls
+        self.assertEqual("".join(c.parameters for c in calls), '{"query": "select 1"')
+
+    def test_malformed_junk_after_close_keeps_value(self):
+        """Stray text after the last close does not swallow the value."""
+        text = (
+            "<tool_call>\n<function=sql_interpreter>\n"
+            "<parameter=query>\nselect 1\n</parameter> junk\n"
+            "</function>\n</tool_call>"
+        )
+        self._assert_all_modes(text, [{"query": "select 1"}])
+
     def test_nested_anyof_array_with_multiple_types_parameter_conversion(self):
         """
         Test several edge cases of parameter conversion for nullable anyOf schemas.

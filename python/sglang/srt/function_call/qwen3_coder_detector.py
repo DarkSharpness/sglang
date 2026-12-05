@@ -37,9 +37,13 @@ class Qwen3CoderDetector(BaseFormatDetector):
         self.tool_call_function_regex = re.compile(
             r"<function=(.*?)</function>|<function=(.*)$", re.DOTALL
         )
-        self.tool_call_parameter_regex = re.compile(
-            r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)",
-            re.DOTALL,
+        # Parameter values are raw text, so a value may itself contain a
+        # literal "</parameter>". A close tag only ends the value when the
+        # next non-whitespace text is structural (see _find_parameter_end).
+        self.structural_after_param_end = (
+            self.parameter_prefix,
+            self.function_end_token,
+            self.tool_call_end_token,
         )
 
         # Streaming State
@@ -58,9 +62,60 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         # Initialize attributes that were missing in the original PR
         self.current_func_name: Optional[str] = None
+        # Set by finish(): no more text will arrive.
+        self._stream_finished: bool = False
 
     def has_tool_call(self, text: str) -> bool:
         return self.tool_call_start_token in text
+
+    def _find_parameter_end(
+        self, value_text: str, final: bool
+    ) -> Optional[tuple[int, int]]:
+        """Locate the end of a parameter value.
+
+        ``value_text`` starts right after ``<parameter=name>``. Returns
+        ``(end_pos, end_token_len)``: the value is ``value_text[:end_pos]`` and
+        parsing resumes at ``end_pos + end_token_len``. Returns ``None`` when
+        the end cannot be decided yet (streaming only).
+
+        ``</parameter>`` ends the value only when the next non-whitespace text
+        is ``<parameter=``, ``</function>``, ``</tool_call>`` or, when
+        ``final``, the end of the text; any other ``</parameter>`` is literal
+        value content. Malformed output without a structural close still ends
+        at the next ``<parameter=`` / ``</function>`` (or the end of the text
+        when ``final``), cutting at the last ``</parameter>`` before it.
+        """
+        close = self.parameter_end_token
+        fallback = len(value_text) if final else -1
+        for token in (self.parameter_prefix, self.function_end_token):
+            pos = value_text.find(token)
+            if pos != -1 and (fallback == -1 or pos < fallback):
+                fallback = pos
+
+        last_close = -1
+        pos = value_text.find(close)
+        while pos != -1 and (fallback == -1 or pos < fallback):
+            after = value_text[pos + len(close) :].lstrip()
+            if after.startswith(self.structural_after_param_end):
+                return pos, len(close)
+            if not after:
+                if final:
+                    return pos, len(close)
+                # Stream may continue with structural text: wait.
+                return None
+            if not final and any(
+                tag.startswith(after) for tag in self.structural_after_param_end
+            ):
+                # Partial structural tag after the close: wait.
+                return None
+            last_close = pos
+            pos = value_text.find(close, pos + 1)
+
+        if fallback == -1:
+            return None
+        if last_close != -1:
+            return last_close, len(close)
+        return fallback, 0
 
     def _get_arguments_config(
         self, func_name: str, tools: Optional[list[Tool]]
@@ -185,6 +240,24 @@ class Qwen3CoderDetector(BaseFormatDetector):
                 )
             return param_value
 
+    def _iter_parameters(self, params_str: str):
+        """Yield ``(name, raw_value)`` for each parameter of a complete body."""
+        pos = params_str.find(self.parameter_prefix)
+        while pos != -1:
+            name_start = pos + len(self.parameter_prefix)
+            name_end = params_str.find(">", name_start)
+            next_prefix = params_str.find(self.parameter_prefix, name_start)
+            if name_end == -1 or (next_prefix != -1 and next_prefix < name_end):
+                # Malformed parameter header without '>': skip it.
+                pos = next_prefix
+                continue
+            value_text = params_str[name_end + 1 :]
+            end_pos, end_len = self._find_parameter_end(value_text, final=True)
+            yield params_str[name_start:name_end], value_text[:end_pos]
+            pos = params_str.find(
+                self.parameter_prefix, name_end + 1 + end_pos + end_len
+            )
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """One-shot parsing for non-streaming scenarios."""
         if self.tool_call_start_token not in text:
@@ -218,12 +291,7 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     )
                     parsed_params = {}
 
-                    for p_match in self.tool_call_parameter_regex.findall(params_str):
-                        if ">" not in p_match:
-                            continue
-                        p_idx = p_match.index(">")
-                        p_name = p_match[:p_idx]
-                        p_val = p_match[p_idx + 1 :]
+                    for p_name, p_val in self._iter_parameters(params_str):
                         # Remove prefixing and trailing \n
                         if p_val.startswith("\n"):
                             p_val = p_val[1:]
@@ -323,29 +391,16 @@ class Qwen3CoderDetector(BaseFormatDetector):
                     value_start_idx = name_end + 1
                     rest_of_slice = current_slice[value_start_idx:]
 
-                    # A parameter can end in multiple ways:
-                    # 1. [Normal] Encounter </parameter>
-                    # 2. [Abnormal] Encounter next <parameter=
-                    # 3. [Abnormal] Encounter </function>
-                    # So we need to find the smallest one as the parameter end position.
-                    cand_end_param = rest_of_slice.find(self.parameter_end_token)
-                    cand_next_param = rest_of_slice.find(self.parameter_prefix)
-                    cand_end_func = rest_of_slice.find(self.function_end_token)
+                    # A parameter ends at a structural </parameter> (one
+                    # followed by the next tag), or, for malformed output, at
+                    # the next <parameter= or </function>. A literal
+                    # </parameter> inside the value is kept as content.
+                    param_end = self._find_parameter_end(
+                        rest_of_slice, final=self._stream_finished
+                    )
 
-                    candidates = []
-                    if cand_end_param != -1:
-                        candidates.append(
-                            (cand_end_param, len(self.parameter_end_token))
-                        )
-                    if cand_next_param != -1:
-                        candidates.append((cand_next_param, 0))
-                    if cand_end_func != -1:
-                        candidates.append((cand_end_func, 0))
-
-                    if candidates:
-                        best_cand = min(candidates, key=lambda x: x[0])
-                        end_pos = best_cand[0]
-                        end_token_len = best_cand[1]
+                    if param_end is not None:
+                        end_pos, end_token_len = param_end
 
                         param_name = current_slice[
                             len(self.parameter_prefix) : name_end
@@ -488,6 +543,24 @@ class Qwen3CoderDetector(BaseFormatDetector):
 
         normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
         return StreamingParseResult(calls=calls, normal_text=normal_text)
+
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release a parameter held back only to see what follows its close.
+
+        A ``</parameter>`` at the very end of the stream cannot be classified
+        until more text arrives; once the stream is over it is the close.
+        """
+        if not (
+            self.is_inside_tool_call
+            and self._buffer.startswith(self.parameter_prefix)
+            and self.parameter_end_token in self._buffer
+        ):
+            return StreamingParseResult()
+        self._stream_finished = True
+        try:
+            return self.parse_streaming_increment("", tools)
+        finally:
+            self._stream_finished = False
 
     def supports_structural_tag(self) -> bool:
         return True
