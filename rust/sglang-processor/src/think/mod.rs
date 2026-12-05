@@ -109,6 +109,9 @@ pub(crate) struct TagConfig {
     pub end: &'static str,
     pub tool_start: Option<&'static str>,
     pub tool_start_at_line_start: bool,
+    /// Template framing right after `end`, dropped from the answer only on
+    /// an exact match (`think_end_separator`).
+    pub end_separator: &'static str,
     // Read only by the OpenAI layer.
     #[cfg_attr(not(feature = "openai"), allow(dead_code))]
     pub reasoning_default: ReasoningDefault,
@@ -150,6 +153,9 @@ pub(crate) struct TagDetector {
     end: &'static str,
     tool_start: Option<&'static str>,
     tool_start_at_line_start: bool,
+    end_separator: &'static str,
+    /// Separator text held after `end` while it may still match.
+    separator_held: Option<String>,
     in_reasoning: bool,
     stream_reasoning: bool,
     force_nonempty_content: bool,
@@ -175,6 +181,8 @@ impl TagDetector {
             end: config.end,
             tool_start: config.tool_start,
             tool_start_at_line_start: config.tool_start_at_line_start,
+            end_separator: config.end_separator,
+            separator_held: None,
             in_reasoning,
             stream_reasoning: options.stream_reasoning,
             force_nonempty_content: options.force_nonempty_content,
@@ -211,14 +219,23 @@ impl TagDetector {
             );
         }
         match processed.split_once(self.end) {
-            Some((reasoning, normal)) => (reasoning.to_owned(), normal.to_owned()),
+            Some((reasoning, normal)) => {
+                let normal = match self.end_separator {
+                    "" => normal,
+                    separator => normal.strip_prefix(separator).unwrap_or(normal),
+                };
+                (reasoning.to_owned(), normal.to_owned())
+            }
             None => (String::new(), processed.to_owned()),
         }
     }
 
     /// `parse_streaming_increment`: the `(reasoning, normal)` delta of one chunk.
     pub(crate) fn push(&mut self, text: &str) -> (String, String) {
-        let split = self.push_impl(text);
+        let mut split = self.push_impl(text);
+        if self.separator_held.is_some() {
+            split.1 = self.consume_end_separator(&split.1);
+        }
         if self.force_nonempty_content {
             if self.in_reasoning {
                 self.accumulated_reasoning.push_str(&split.0);
@@ -250,6 +267,9 @@ impl TagDetector {
         {
             self.buffer.clear();
             self.in_reasoning = false;
+            if !self.end_separator.is_empty() {
+                self.separator_held = Some(String::new());
+            }
             let normal = current[end_idx + self.end.len()..].to_owned();
             return (current[..end_idx].to_owned(), normal);
         }
@@ -286,7 +306,8 @@ impl TagDetector {
     /// `finish`: flush what the stream still holds when it ends.
     pub(crate) fn finish(&mut self) -> (String, String) {
         if !self.in_reasoning {
-            return (String::new(), std::mem::take(&mut self.buffer));
+            let held = self.separator_held.take().unwrap_or_default();
+            return (String::new(), held + &std::mem::take(&mut self.buffer));
         }
         let buffer = std::mem::take(&mut self.buffer);
         let buffer = buffer
@@ -300,6 +321,20 @@ impl TagDetector {
             return (String::new(), normal);
         }
         (buffer, String::new())
+    }
+
+    /// Drop `end_separator` from the start of the streamed answer: hold a
+    /// prefix of it until the next chunk decides, release anything else.
+    fn consume_end_separator(&mut self, text: &str) -> String {
+        let held = self.separator_held.take().unwrap_or_default() + text;
+        if let Some(rest) = held.strip_prefix(self.end_separator) {
+            return rest.to_owned();
+        }
+        if self.end_separator.starts_with(held.as_str()) {
+            self.separator_held = Some(held);
+            return String::new();
+        }
+        held
     }
 
     fn nonempty_content(&self, (reasoning, normal): (String, String)) -> (String, String) {

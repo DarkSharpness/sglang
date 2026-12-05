@@ -81,9 +81,15 @@ class BaseReasoningFormatDetector:
         reasoning_default: str = "always",
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
+        think_end_separator: str = "",
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
+        # Chat-template framing written right after think_end_token (Qwen3's
+        # `</think>\n\n`). Dropped from the answer only on an exact match.
+        self.think_end_separator = think_end_separator
+        # Separator text held after think_end_token while it may still match.
+        self._separator_held: Optional[str] = None
         self.think_excluded_tokens = think_excluded_tokens
         self.tool_start_token = tool_start_token
         # Only a tool_start_token that begins a line interrupts reasoning, so
@@ -206,6 +212,10 @@ class BaseReasoningFormatDetector:
             splits = processed_text.split(self.think_end_token, maxsplit=1)
             reasoning_text = splits[0]
             normal_text = splits[1]
+            if self.think_end_separator and normal_text.startswith(
+                self.think_end_separator
+            ):
+                normal_text = normal_text[len(self.think_end_separator) :]
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
@@ -225,6 +235,8 @@ class BaseReasoningFormatDetector:
             Streams reasoning content as it arrives
         """
         ret = self._parse_streaming_increment_impl(new_text)
+        if self._separator_held is not None:
+            ret.normal_text = self._consume_think_end_separator(ret.normal_text)
         if self._force_nonempty_content:
             if self._in_reasoning:
                 self._accumulated_reasoning += ret.reasoning_text
@@ -271,6 +283,8 @@ class BaseReasoningFormatDetector:
             self._buffer = ""
             self._in_reasoning = False
             normal_text = current_text[end_idx + len(self.think_end_token) :]
+            if self.think_end_separator:
+                self._separator_held = ""
 
             return StreamingParseResult(
                 normal_text=normal_text, reasoning_text=reasoning_text
@@ -315,6 +329,22 @@ class BaseReasoningFormatDetector:
 
         return StreamingParseResult()
 
+    def _consume_think_end_separator(self, text: str) -> str:
+        """Drop think_end_separator from the start of the streamed answer.
+
+        A prefix of it is held until the next chunk decides; anything else
+        releases the held text unchanged."""
+        held = self._separator_held + text
+        separator = self.think_end_separator
+        if held.startswith(separator):
+            self._separator_held = None
+            return held[len(separator) :]
+        if separator.startswith(held):
+            self._separator_held = held
+            return ""
+        self._separator_held = None
+        return held
+
     def _strip_leading_think_start(self, text: str) -> str:
         think_start_text = self.think_start_token + self.think_start_self_label
         if text.startswith(think_start_text):
@@ -353,8 +383,9 @@ class BaseReasoningFormatDetector:
         force_nonempty_content emits it as normal_text, else as reasoning_text."""
         if not self._in_reasoning:
             # Same as the reasoning-side flush below: a held-back slice that never
-            # became a token is content.
-            leftover = self._buffer
+            # became a token is content, as is a separator cut short.
+            leftover = (self._separator_held or "") + self._buffer
+            self._separator_held = None
             self._buffer = ""
             return StreamingParseResult(normal_text=leftover)
 
@@ -617,6 +648,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
             thinks_internally=True,
             reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
+            # The chat template writes `</think>\n\n` before the answer.
+            think_end_separator="\n\n",
         )
 
 
@@ -1710,6 +1743,8 @@ class _DeepSeekV3Detector(Qwen3Detector):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.reasoning_default = "explicit_thinking"
+        # Its template writes the answer right after `</think>`.
+        self.think_end_separator = ""
 
 
 class _FlintDetector(Qwen3Detector):

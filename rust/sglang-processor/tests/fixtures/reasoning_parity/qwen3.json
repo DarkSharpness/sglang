@@ -19,38 +19,43 @@
     {"chunks": ["\n\n</think>\n\n", "Direct answer."]},
     {"chunks": ["No thinking at all."]},
     {"chunks": ["<think>\n\n</think>\n\n", "Thinking disabled."]},
-    {"chunks": ["a", "<", "/", "t", "h", "i", "n", "k", ">", "b"]}
+    {"chunks": ["a", "<", "/", "t", "h", "i", "n", "k", ">", "b"]},
+    {"chunks": ["Plan.</think>", "\n", "\nFive"]},
+    {"chunks": ["Plan.</think>\n", "x"]},
+    {"chunks": ["Plan.</think>", "\n"]},
+    {"chunks": ["Plan.</think>\n\n\n", "Three newlines"]},
+    {"chunks": ["Plan.</think>\n", "\n<tool_", "call>\n<function=f>\n</function>\n</tool_call>"]}
   ],
   "cases": [
     {
       "input": 0,
       "force": true,
       "stream": true,
-      "steps": [["The user", ""], [" greets me.\n", ""], ["", ""], ["", "\n\nHello!"], ["", ""]],
-      "unary": ["The user greets me.\n", "\n\nHello!"]
+      "steps": [["The user", ""], [" greets me.\n", ""], ["", ""], ["", "Hello!"], ["", ""]],
+      "unary": ["The user greets me.\n", "Hello!"]
     },
     {
       "input": 0,
       "force": true,
       "stream": true,
       "nonempty": true,
-      "steps": [["The user", ""], [" greets me.\n", ""], ["", ""], ["", "\n\nHello!"], ["", ""]],
-      "unary": ["The user greets me.\n", "\n\nHello!"]
+      "steps": [["The user", ""], [" greets me.\n", ""], ["", ""], ["", "Hello!"], ["", ""]],
+      "unary": ["The user greets me.\n", "Hello!"]
     },
     {
       "input": 0,
       "force": true,
       "stream": false,
-      "steps": [["", ""], ["", ""], ["The user greets me.\n", ""], ["", "\n\nHello!"], ["", ""]],
-      "unary": ["The user greets me.\n", "\n\nHello!"]
+      "steps": [["", ""], ["", ""], ["The user greets me.\n", ""], ["", "Hello!"], ["", ""]],
+      "unary": ["The user greets me.\n", "Hello!"]
     },
     {
       "input": 0,
       "force": true,
       "stream": false,
       "nonempty": true,
-      "steps": [["", ""], ["", ""], ["The user greets me.\n", ""], ["", "\n\nHello!"], ["", ""]],
-      "unary": ["The user greets me.\n", "\n\nHello!"]
+      "steps": [["", ""], ["", ""], ["The user greets me.\n", ""], ["", "Hello!"], ["", ""]],
+      "unary": ["The user greets me.\n", "Hello!"]
     },
     {
       "input": 0,
@@ -86,15 +91,15 @@
       "input": 1,
       "force": true,
       "stream": true,
-      "steps": [["Let me think", ""], ["", "\n\nAnswer"], ["", ""]],
-      "unary": ["Let me think", "\n\nAnswer"]
+      "steps": [["Let me think", ""], ["", "Answer"], ["", ""]],
+      "unary": ["Let me think", "Answer"]
     },
     {
       "input": 1,
       "force": true,
       "stream": false,
-      "steps": [["", ""], ["Let me think", "\n\nAnswer"], ["", ""]],
-      "unary": ["Let me think", "\n\nAnswer"]
+      "steps": [["", ""], ["Let me think", "Answer"], ["", ""]],
+      "unary": ["Let me think", "Answer"]
     },
     {
       "input": 1,
@@ -114,29 +119,29 @@
       "input": 2,
       "force": true,
       "stream": true,
-      "steps": [["", ""], ["\nreason\n", ""], ["", ""], ["", "\n\ndone"], ["", ""]],
-      "unary": ["\nreason\n", "\n\ndone"]
+      "steps": [["", ""], ["\nreason\n", ""], ["", ""], ["", "done"], ["", ""]],
+      "unary": ["\nreason\n", "done"]
     },
     {
       "input": 2,
       "force": true,
       "stream": false,
-      "steps": [["", ""], ["", ""], ["\nreason\n", ""], ["", "\n\ndone"], ["", ""]],
-      "unary": ["\nreason\n", "\n\ndone"]
+      "steps": [["", ""], ["", ""], ["\nreason\n", ""], ["", "done"], ["", ""]],
+      "unary": ["\nreason\n", "done"]
     },
     {
       "input": 2,
       "force": false,
       "stream": true,
-      "steps": [["", ""], ["\nreason\n", ""], ["", ""], ["", "\n\ndone"], ["", ""]],
-      "unary": ["\nreason\n", "\n\ndone"]
+      "steps": [["", ""], ["\nreason\n", ""], ["", ""], ["", "done"], ["", ""]],
+      "unary": ["\nreason\n", "done"]
     },
     {
       "input": 2,
       "force": false,
       "stream": false,
-      "steps": [["", ""], ["", ""], ["\nreason\n", ""], ["", "\n\ndone"], ["", ""]],
-      "unary": ["\nreason\n", "\n\ndone"]
+      "steps": [["", ""], ["", ""], ["\nreason\n", ""], ["", "done"], ["", ""]],
+      "unary": ["\nreason\n", "done"]
     },
     {
       "input": 3,
@@ -353,15 +358,15 @@
       "input": 7,
       "force": true,
       "stream": true,
-      "steps": [["\n\n", "\n\n"], ["", "Direct answer."], ["", ""]],
-      "unary": ["\n\n", "\n\nDirect answer."]
+      "steps": [["\n\n", ""], ["", "Direct answer."], ["", ""]],
+      "unary": ["\n\n", "Direct answer."]
     },
     {
       "input": 7,
       "force": true,
       "stream": false,
-      "steps": [["\n\n", "\n\n"], ["", "Direct answer."], ["", ""]],
-      "unary": ["\n\n", "\n\nDirect answer."]
+      "steps": [["\n\n", ""], ["", "Direct answer."], ["", ""]],
+      "unary": ["\n\n", "Direct answer."]
     },
     {
       "input": 7,
@@ -409,29 +414,29 @@
       "input": 9,
       "force": true,
       "stream": true,
-      "steps": [["\n\n", "\n\n"], ["", "Thinking disabled."], ["", ""]],
-      "unary": ["\n\n", "\n\nThinking disabled."]
+      "steps": [["\n\n", ""], ["", "Thinking disabled."], ["", ""]],
+      "unary": ["\n\n", "Thinking disabled."]
     },
     {
       "input": 9,
       "force": true,
       "stream": false,
-      "steps": [["\n\n", "\n\n"], ["", "Thinking disabled."], ["", ""]],
-      "unary": ["\n\n", "\n\nThinking disabled."]
+      "steps": [["\n\n", ""], ["", "Thinking disabled."], ["", ""]],
+      "unary": ["\n\n", "Thinking disabled."]
     },
     {
       "input": 9,
       "force": false,
       "stream": true,
-      "steps": [["\n\n", "\n\n"], ["", "Thinking disabled."], ["", ""]],
-      "unary": ["\n\n", "\n\nThinking disabled."]
+      "steps": [["\n\n", ""], ["", "Thinking disabled."], ["", ""]],
+      "unary": ["\n\n", "Thinking disabled."]
     },
     {
       "input": 9,
       "force": false,
       "stream": false,
-      "steps": [["\n\n", "\n\n"], ["", "Thinking disabled."], ["", ""]],
-      "unary": ["\n\n", "\n\nThinking disabled."]
+      "steps": [["\n\n", ""], ["", "Thinking disabled."], ["", ""]],
+      "unary": ["\n\n", "Thinking disabled."]
     },
     {
       "input": 10,
@@ -508,6 +513,166 @@
         ["", ""]
       ],
       "unary": ["", "a</think>b"]
+    },
+    {
+      "input": 11,
+      "force": true,
+      "stream": true,
+      "steps": [["Plan.", ""], ["", ""], ["", "Five"], ["", ""]],
+      "unary": ["Plan.", "Five"]
+    },
+    {
+      "input": 11,
+      "force": true,
+      "stream": false,
+      "steps": [["Plan.", ""], ["", ""], ["", "Five"], ["", ""]],
+      "unary": ["Plan.", "Five"]
+    },
+    {
+      "input": 11,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Plan.</think>"], ["", "\n"], ["", "\nFive"], ["", ""]],
+      "unary": ["", "Plan.</think>\n\nFive"]
+    },
+    {
+      "input": 11,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Plan.</think>"], ["", "\n"], ["", "\nFive"], ["", ""]],
+      "unary": ["", "Plan.</think>\n\nFive"]
+    },
+    {
+      "input": 12,
+      "force": true,
+      "stream": true,
+      "steps": [["Plan.", ""], ["", "\nx"], ["", ""]],
+      "unary": ["Plan.", "\nx"]
+    },
+    {
+      "input": 12,
+      "force": true,
+      "stream": false,
+      "steps": [["Plan.", ""], ["", "\nx"], ["", ""]],
+      "unary": ["Plan.", "\nx"]
+    },
+    {
+      "input": 12,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Plan.</think>\n"], ["", "x"], ["", ""]],
+      "unary": ["", "Plan.</think>\nx"]
+    },
+    {
+      "input": 12,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Plan.</think>\n"], ["", "x"], ["", ""]],
+      "unary": ["", "Plan.</think>\nx"]
+    },
+    {
+      "input": 13,
+      "force": true,
+      "stream": true,
+      "steps": [["Plan.", ""], ["", ""], ["", "\n"]],
+      "unary": ["Plan.", "\n"]
+    },
+    {
+      "input": 13,
+      "force": true,
+      "stream": false,
+      "steps": [["Plan.", ""], ["", ""], ["", "\n"]],
+      "unary": ["Plan.", "\n"]
+    },
+    {
+      "input": 13,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Plan.</think>"], ["", "\n"], ["", ""]],
+      "unary": ["", "Plan.</think>\n"]
+    },
+    {
+      "input": 13,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Plan.</think>"], ["", "\n"], ["", ""]],
+      "unary": ["", "Plan.</think>\n"]
+    },
+    {
+      "input": 14,
+      "force": true,
+      "stream": true,
+      "steps": [["Plan.", "\n"], ["", "Three newlines"], ["", ""]],
+      "unary": ["Plan.", "\nThree newlines"]
+    },
+    {
+      "input": 14,
+      "force": true,
+      "stream": false,
+      "steps": [["Plan.", "\n"], ["", "Three newlines"], ["", ""]],
+      "unary": ["Plan.", "\nThree newlines"]
+    },
+    {
+      "input": 14,
+      "force": false,
+      "stream": true,
+      "steps": [["", "Plan.</think>\n\n\n"], ["", "Three newlines"], ["", ""]],
+      "unary": ["", "Plan.</think>\n\n\nThree newlines"]
+    },
+    {
+      "input": 14,
+      "force": false,
+      "stream": false,
+      "steps": [["", "Plan.</think>\n\n\n"], ["", "Three newlines"], ["", ""]],
+      "unary": ["", "Plan.</think>\n\n\nThree newlines"]
+    },
+    {
+      "input": 15,
+      "force": true,
+      "stream": true,
+      "steps": [
+        ["Plan.", ""],
+        ["", "<tool_"],
+        ["", "call>\n<function=f>\n</function>\n</tool_call>"],
+        ["", ""]
+      ],
+      "unary": ["Plan.", "<tool_call>\n<function=f>\n</function>\n</tool_call>"]
+    },
+    {
+      "input": 15,
+      "force": true,
+      "stream": false,
+      "steps": [
+        ["Plan.", ""],
+        ["", "<tool_"],
+        ["", "call>\n<function=f>\n</function>\n</tool_call>"],
+        ["", ""]
+      ],
+      "unary": ["Plan.", "<tool_call>\n<function=f>\n</function>\n</tool_call>"]
+    },
+    {
+      "input": 15,
+      "force": false,
+      "stream": true,
+      "steps": [
+        ["", "Plan.</think>\n"],
+        ["", "\n<tool_"],
+        ["", "call>\n<function=f>\n</function>\n</tool_call>"],
+        ["", ""]
+      ],
+      "unary": ["", "Plan.</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>"]
+    },
+    {
+      "input": 15,
+      "force": false,
+      "stream": false,
+      "steps": [
+        ["", "Plan.</think>\n"],
+        ["", "\n<tool_"],
+        ["", "call>\n<function=f>\n</function>\n</tool_call>"],
+        ["", ""]
+      ],
+      "unary": ["", "Plan.</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call>"]
     }
   ]
 }

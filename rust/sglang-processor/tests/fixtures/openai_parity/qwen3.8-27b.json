@@ -62,7 +62,7 @@
               "index": 0,
               "message": {
                 "role": "assistant",
-                "content": "\n\nFive",
+                "content": "Five",
                 "reasoning_content": "The user asks for the result of 2+3 and wants a one-word answer.\n"
               },
               "logprobs": null,
@@ -169,7 +169,6 @@
           {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": " hi"}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": {"prompt_tokens": 55, "total_tokens": 75, "completion_tokens": 20, "prompt_tokens_details": null, "reasoning_tokens": 20, "completion_tokens_details": {"reasoning_tokens": 20}}},
           {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": "."}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": {"prompt_tokens": 55, "total_tokens": 76, "completion_tokens": 21, "prompt_tokens_details": null, "reasoning_tokens": 21, "completion_tokens_details": {"reasoning_tokens": 21}}},
           {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": "\n"}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": {"prompt_tokens": 55, "total_tokens": 77, "completion_tokens": 22, "prompt_tokens_details": null, "reasoning_tokens": 22, "completion_tokens_details": {"reasoning_tokens": 22}}},
-          {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "\n\n"}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": {"prompt_tokens": 55, "total_tokens": 79, "completion_tokens": 24, "prompt_tokens_details": null, "reasoning_tokens": 23, "completion_tokens_details": {"reasoning_tokens": 23}}},
           {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null, "content": "hi"}, "logprobs": null, "finish_reason": null, "matched_stop": null}], "usage": {"prompt_tokens": 55, "total_tokens": 80, "completion_tokens": 25, "prompt_tokens_details": null, "reasoning_tokens": 23, "completion_tokens_details": {"reasoning_tokens": 23}}},
           {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [{"index": 0, "delta": {"reasoning_content": null}, "logprobs": null, "finish_reason": "stop", "matched_stop": 248046}]},
           {"id": "f471675dd8ea4a4cb67b95509c57124d", "object": "chat.completion.chunk", "created": 1791978408, "model": "Qwen/Qwen3.8-27B", "choices": [], "usage": {"prompt_tokens": 55, "total_tokens": 81, "completion_tokens": 26, "prompt_tokens_details": null, "reasoning_tokens": 23, "completion_tokens_details": {"reasoning_tokens": 23}}},
@@ -380,7 +379,7 @@
               "index": 0,
               "message": {
                 "role": "assistant",
-                "content": "\n\n7 × 6 = **42**",
+                "content": "7 × 6 = **42**",
                 "reasoning_content": "The user is asking a simple multiplication question: 7 times 6.\n\n7 × 6 = 42\n"
               },
               "logprobs": null,
@@ -865,7 +864,7 @@
               "index": 0,
               "message": {
                 "role": "assistant",
-                "content": "\n\n",
+                "content": "",
                 "reasoning_content": "The user wants the weather in Tokyo for the next 3 days. I have a get_weather function that takes a city and an optional days parameter. Let me call it with city=\"Tokyo\" and days=3.\n",
                 "tool_calls": [
                   {

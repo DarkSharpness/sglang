@@ -229,6 +229,86 @@ class TestQwen3Detector(CustomTestCase):
         self.assertEqual(result.normal_text, text)
         self.assertEqual(result.reasoning_text, "")
 
+    @staticmethod
+    def _stream(chunks, **kwargs):
+        detector = Qwen3Detector(force_reasoning=True, **kwargs)
+        steps = [detector.parse_streaming_increment(c) for c in chunks]
+        steps.append(detector.finish())
+        return (
+            "".join(s.reasoning_text for s in steps),
+            "".join(s.normal_text for s in steps),
+            [s.normal_text for s in steps],
+        )
+
+    def test_think_end_separator_dropped(self):
+        """The template's `</think>\\n\\n` is framing, not answer content."""
+        text = "Plan.\n</think>\n\nFive"
+        result = Qwen3Detector(force_reasoning=True).detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "Plan.\n")
+        self.assertEqual(result.normal_text, "Five")
+        for chunks in (
+            ["Plan.\n", "</think>", "\n\n", "Five"],
+            ["Plan.\n</think>\n\nFive"],
+            ["Plan.\n</think>", "\n", "\n", "Five"],
+            ["Plan.\n</think>\n", "\nFive"],
+        ):
+            reasoning, normal, _ = self._stream(chunks)
+            self.assertEqual((reasoning, normal), ("Plan.\n", "Five"), chunks)
+
+    def test_think_end_separator_split_is_held(self):
+        """A partial separator is held, not streamed, until the next chunk."""
+        _, _, normals = self._stream(["Plan.</think>", "\n", "\n", "Five"])
+        self.assertEqual(normals, ["", "", "", "Five", ""])
+
+    def test_think_end_separator_needs_exact_match(self):
+        """Anything but the exact separator after `</think>` stays content."""
+        for tail in ("\nFive", "Five", "\n\n\nFive", " \n\nFive", "\n \nFive"):
+            text = "Plan.</think>" + tail
+            want = tail[2:] if tail.startswith("\n\n") else tail
+            result = Qwen3Detector(force_reasoning=True).detect_and_parse(text)
+            self.assertEqual(result.normal_text, want, tail)
+            for chunks in (
+                ["Plan.</think>", tail],
+                ["Plan.</think>"] + list(tail),
+            ):
+                _, normal, _ = self._stream(chunks)
+                self.assertEqual(normal, want, chunks)
+
+    def test_think_end_separator_released_at_stream_end(self):
+        """A separator cut short by the end of generation is returned unchanged."""
+        _, normal, normals = self._stream(["Plan.</think>", "\n"])
+        self.assertEqual(normal, "\n")
+        self.assertEqual(normals[-1], "\n")
+        result = Qwen3Detector(force_reasoning=True).detect_and_parse("Plan.</think>\n")
+        self.assertEqual(result.normal_text, "\n")
+
+    def test_think_end_separator_before_tool_call(self):
+        """No newline-only content is left beside a tool call."""
+        tool = '<tool_call>\n{"name": "f"}\n</tool_call>'
+        result = Qwen3Detector(force_reasoning=True).detect_and_parse(
+            "Plan.</think>\n\n" + tool
+        )
+        self.assertEqual(result.normal_text, tool)
+        _, normal, _ = self._stream(
+            ["Plan.", "</think>", "\n\n", "<tool_call>", tool[11:]]
+        )
+        self.assertEqual(normal, tool)
+
+    def test_think_end_separator_only_after_think_end(self):
+        """Thinking-off output and tool-call interruptions keep their newlines."""
+        self.assertEqual(
+            Qwen3Detector().detect_and_parse("\n\nFive").normal_text, "\n\nFive"
+        )
+        _, normal, _ = self._stream(["Plan.\n\n<tool_call>", "\n\nx"])
+        self.assertEqual(normal, "<tool_call>\n\nx")
+
+    def test_deepseek_v3_keeps_newlines(self):
+        """DeepSeek-V3 shares Qwen3's tags but not its separator."""
+        parser = ReasoningParser("deepseek-v3", force_reasoning=True)
+        self.assertEqual(
+            parser.parse_non_stream("Plan.</think>\n\nFive")[1], "\n\nFive"
+        )
+
 
 class TestDeepSeekV4Detector(CustomTestCase):
     def test_strict_thinking_excludes_deepseek_control_tokens(self):
@@ -711,13 +791,14 @@ class TestReasoningParser(CustomTestCase):
         self.assertEqual(normal, "The answer is 42.")
 
     def test_parse_non_stream_preserves_payload_whitespace(self):
-        """Non-streaming parsing must not rewrite text inside or after reasoning."""
+        """Non-streaming parsing drops only the template's `</think>\\n\\n`
+        separator; whitespace inside or after the payload stays."""
         parser = ReasoningParser("qwen3")
         reasoning, normal = parser.parse_non_stream(
-            "<think>\nLet me think\n</think>\n\nThe answer is 42.\n"
+            "<think>\nLet me think\n</think>\n\n\nThe answer is 42.\n"
         )
         self.assertEqual(reasoning, "\nLet me think\n")
-        self.assertEqual(normal, "\n\nThe answer is 42.\n")
+        self.assertEqual(normal, "\nThe answer is 42.\n")
 
     def test_parse_non_stream_strips_repeated_leading_start_tokens(self):
         """Repeated leading start tokens are markers, not reasoning payload."""
@@ -736,10 +817,10 @@ class TestReasoningParser(CustomTestCase):
         self.assertEqual(normal, "")
 
         reasoning, normal = parser.parse_stream_chunk(
-            "\nLet me think\n</think>\n\nThe answer is 42.\n"
+            "\nLet me think\n</think>\n\n\nThe answer is 42.\n"
         )
         self.assertEqual(reasoning, "\nLet me think\n")
-        self.assertEqual(normal, "\n\nThe answer is 42.\n")
+        self.assertEqual(normal, "\nThe answer is 42.\n")
 
     def test_parse_stream_chunk(self):
         """Test streaming chunk parsing."""
