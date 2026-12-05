@@ -812,7 +812,14 @@ def gdn_replayssm_compact_commit_kernel(
             )
 
 
-@triton.jit
+# The cursor kernels run eagerly once per verify step with the live batch size.
+# A batch-sized tile or a specialized row count would compile a new variant the
+# first time a step reaches a new size, stalling that step; a fixed row tile and
+# an unspecialized ``n_rows`` keep one compiled variant for every batch size.
+_CURSOR_ROW_BLOCK = 128
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _finish_gdn_replayssm_circular_fold_kernel(
     write_pos,
     cache_base,
@@ -831,7 +838,7 @@ def _finish_gdn_replayssm_circular_fold_kernel(
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
 ):
-    offs = tl.arange(0, BLOCK)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row_mask = offs < n_rows
     state_idx = tl.load(
         state_batch_indices + offs * stride_indices,
@@ -861,7 +868,7 @@ def _finish_gdn_replayssm_circular_fold_kernel(
     tl.store(is_flush + replay_idx * STRIDE_FL, 0, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _advance_gdn_spec_cursors_kernel(
     write_pos_ptr,
     cache_base_ptr,
@@ -885,7 +892,7 @@ def _advance_gdn_spec_cursors_kernel(
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
 ):
-    offs = tl.arange(0, BLOCK)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     row_mask = offs < n_rows
     state_idx = tl.load(
         state_indices_ptr + offs * stride_state_indices,
@@ -1331,8 +1338,7 @@ def commit_gdn_replayssm_spec(
     if cache_buf_len is None:
         cache_buf_len = max_cache_len
     n_rows = replay_indices.shape[0]
-    BLOCK = triton.next_power_of_2(max(1, n_rows))
-    _advance_gdn_spec_cursors_kernel[(1,)](
+    _advance_gdn_spec_cursors_kernel[(triton.cdiv(max(1, n_rows), _CURSOR_ROW_BLOCK),)](
         write_pos,
         cache_base,
         is_flush,
@@ -1347,7 +1353,7 @@ def commit_gdn_replayssm_spec(
         MAX_SPEC_LEN=0 if fold_every_commit else max_spec_len,
         CACHE_BUF_LEN=cache_buf_len,
         FOLD_EVERY_COMMIT=fold_every_commit,
-        BLOCK=BLOCK,
+        BLOCK=_CURSOR_ROW_BLOCK,
         NULL_BLOCK_ID=null_block_id,
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
@@ -1447,8 +1453,9 @@ def commit_gdn_replayssm_circular(
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
     )
-    block = triton.next_power_of_2(max(1, B))
-    _finish_gdn_replayssm_circular_fold_kernel[(1,)](
+    _finish_gdn_replayssm_circular_fold_kernel[
+        (triton.cdiv(max(1, B), _CURSOR_ROW_BLOCK),)
+    ](
         write_pos,
         cache_base,
         is_flush,
@@ -1458,7 +1465,7 @@ def commit_gdn_replayssm_circular(
         stride_indices=state_batch_indices.stride(0),
         stride_replay_indices=replay_indices.stride(0),
         MAX_CACHE_LEN=max_cache_len,
-        BLOCK=block,
+        BLOCK=_CURSOR_ROW_BLOCK,
         NULL_BLOCK_ID=null_block_id,
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),

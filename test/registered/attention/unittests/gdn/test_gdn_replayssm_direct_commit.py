@@ -21,8 +21,10 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
     commit_gdn_replayssm_after_verify,
+    commit_gdn_replayssm_circular,
     commit_gdn_replayssm_spec,
 )
 from sglang.srt.environ import envs
@@ -879,6 +881,107 @@ class TestGDNReplaySSMSpecCursors(CustomTestCase):
                 untouched.view(rows, entry_bytes)[mask],
             )
         )
+
+    def test_cursor_kernels_compile_once_across_batch_sizes(self):
+        """The served batch size changes from step to step: the advance and
+        finish kernels reuse one compiled variant for every size (1, odd, a
+        multiple of 16, beyond one row tile) and move each cursor as a
+        per-row reference does."""
+        kernels = (
+            gdn_replayssm_spec_decode._advance_gdn_spec_cursors_kernel,
+            gdn_replayssm_spec_decode._finish_gdn_replayssm_circular_fold_kernel,
+        )
+        dev = torch.cuda.current_device()
+
+        def variants():
+            counts = []
+            for kernel in kernels:
+                caches = kernel.device_caches.get(dev)
+                counts.append(0 if caches is None else len(caches[0]))
+            return tuple(counts)
+
+        rows, ring, spec_len, dim = 320, RING, 3, 16
+        null = -1
+        gen = torch.Generator().manual_seed(0)
+        # One small ring so the finish launch runs behind its commit kernel.
+        checkpoint = torch.zeros(1, rows, 1, dim, dim, device="cuda")
+        d_cache = torch.zeros(1, rows, 1, ring, dim, device="cuda")
+        k_cache = torch.zeros(1, rows, 1, ring, dim, device="cuda")
+        g_cache = torch.zeros(1, rows, 1, ring, device="cuda")
+
+        def ref_advance(wp, cb, fl, acc, replay, state, fold_every_commit):
+            for i in range(replay.numel()):
+                if state[i] <= null:
+                    continue
+                r = int(replay[i])
+                w, b, f, a = int(wp[r]), int(cb[r]), int(fl[r]), int(acc[i])
+                if a > 0 and f != 0:
+                    b = (b + w) & (ring - 1)
+                w = a if f != 0 else w + a
+                if fold_every_commit:
+                    f = int(w > 0)
+                else:
+                    f = int(w + 2 * spec_len > ring)
+                wp[r], cb[r], fl[r] = w, b, f
+
+        def ref_finish(wp, cb, fl, replay, state):
+            for i in range(replay.numel()):
+                r = int(replay[i])
+                if state[i] <= null or fl[r] == 0:
+                    continue
+                cb[r] = (int(cb[r]) + int(wp[r])) & (ring - 1)
+                wp[r], fl[r] = 0, 0
+
+        seen = []
+        for step, n in enumerate((1, 3, 16, 5, 17, 96, 200, 2)):
+            fold_every_commit = step % 2 == 0
+            wp = torch.randint(0, 6, (rows,), generator=gen, dtype=torch.int32)
+            cb = torch.randint(0, ring, (rows,), generator=gen, dtype=torch.int32)
+            fl = torch.randint(0, 2, (rows,), generator=gen, dtype=torch.int8)
+            replay = torch.randperm(rows, generator=gen)[:n]
+            state = torch.randperm(rows, generator=gen)[:n].to(torch.int32)
+            state[torch.rand(n, generator=gen) < 0.25] = null
+            acc = torch.randint(1, spec_len + 2, (n,), generator=gen, dtype=torch.int32)
+            cursors = [t.cuda() for t in (wp, cb, fl)]
+            commit_gdn_replayssm_spec(
+                *cursors,
+                num_accepted=acc.cuda(),
+                replay_indices=replay.cuda(),
+                state_batch_indices=state.cuda(),
+                max_cache_len=ring,
+                max_spec_len=spec_len,
+                fold_every_commit=fold_every_commit,
+                null_block_id=null,
+            )
+            ref_advance(wp, cb, fl, acc, replay, state, fold_every_commit)
+            for name, got, want in zip(("write_pos", "cache_base"), cursors, (wp, cb)):
+                self.assertEqual(got.cpu().tolist(), want.tolist(), f"{name} n={n}")
+            self.assertEqual(cursors[2].cpu().tolist(), fl.tolist(), f"flush n={n}")
+            commit_gdn_replayssm_circular(
+                checkpoint_state=checkpoint,
+                d_cache=d_cache,
+                k_cache=k_cache,
+                g_cache=g_cache,
+                d_residual_cache=None,
+                k_residual_cache=None,
+                state_batch_indices=state.cuda(),
+                replay_indices=replay.cuda(),
+                write_pos=cursors[0],
+                cache_base=cursors[1],
+                is_flush=cursors[2],
+                accept_lens=acc.cuda(),
+                null_block_id=null,
+            )
+            ref_finish(wp, cb, fl, replay, state)
+            for name, got, want in zip(
+                ("write_pos", "cache_base", "is_flush"), cursors, (wp, cb, fl)
+            ):
+                self.assertEqual(
+                    got.cpu().tolist(), want.tolist(), f"finish {name} n={n}"
+                )
+            if step >= 2:  # both fold modes have compiled once
+                seen.append(variants())
+        self.assertEqual(len(set(seen)), 1, f"compiled variants per step: {seen}")
 
 
 if __name__ == "__main__":
