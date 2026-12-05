@@ -265,6 +265,24 @@ class MinimaxM3Detector(BaseFormatDetector):
         return True
 
     def _consume_param_start(self, calls: List[ToolCallItem]) -> bool:
+        ns_start = self._buffer.find(MINIMAX_NS_TOKEN)
+        if ns_start == -1:
+            return False
+        head = self._buffer[ns_start + len(MINIMAX_NS_TOKEN) :].lstrip(
+            self.TAG_SPACING_CHARS
+        )
+        if not head:
+            return False
+        if not head.startswith("<"):
+            return self._consume_elided_param(ns_start, calls)
+        if head.startswith("</"):
+            # A stray closing tag cannot open a parameter; skip it.
+            gt = self._buffer.find(">", ns_start + len(MINIMAX_NS_TOKEN))
+            if gt == -1:
+                return False
+            self._buffer = self._buffer[gt + 1 :]
+            return True
+
         start = self._buffer.find(self.PARAM_START_PREFIX)
         if start == -1:
             return False
@@ -302,6 +320,50 @@ class MinimaxM3Detector(BaseFormatDetector):
             json.dumps(tag, ensure_ascii=False),
         )
         self._append_stream_call(calls, prefix)
+        self._is_first_param = False
+        return True
+
+    def _consume_elided_param(self, ns_start: int, calls: List[ToolCallItem]) -> bool:
+        # The model sometimes drops a parameter's opening tag: the value sits
+        # between the namespace marker and a closing tag naming the parameter,
+        # e.g. NS + "a.txt" + NS + "</filename>". The name is only known at the
+        # closing tag, so the value is buffered and emitted whole.
+        value_start = ns_start + len(MINIMAX_NS_TOKEN)
+        value_end = self._buffer.find(MINIMAX_NS_TOKEN, value_start)
+        if value_end == -1:
+            return False
+
+        close_start = value_end + len(MINIMAX_NS_TOKEN)
+        close_head = self._buffer[close_start : close_start + 2]
+        if "</".startswith(close_head) and len(close_head) < 2:
+            return False
+        if close_head != "</":
+            # Stray text at a parameter boundary; dropped, as non-streaming does.
+            self._buffer = self._buffer[value_end:]
+            return True
+
+        gt = self._buffer.find(">", close_start + 2)
+        if gt == -1:
+            return False
+
+        tag = self._buffer[close_start + 2 : gt].strip()
+        if not tag or tag.startswith("/"):
+            self._buffer = self._buffer[value_end:]
+            return True
+
+        param_schema = self._get_child_schema(self._current_function_schema, tag)
+        value = self._convert_leaf_value(
+            self._buffer[value_start:value_end].strip(), param_schema
+        )
+        self._buffer = self._buffer[gt + 1 :]
+        self._append_stream_call(
+            calls,
+            "{}{}: {}".format(
+                "" if self._is_first_param else ", ",
+                json.dumps(tag, ensure_ascii=False),
+                json.dumps(value, ensure_ascii=False),
+            ),
+        )
         self._is_first_param = False
         return True
 
@@ -545,9 +607,18 @@ class MinimaxM3Detector(BaseFormatDetector):
             }
         ]
 
-        for chunk in body.split(MINIMAX_NS_TOKEN):
-            chunk = chunk.strip()
-            if not chunk:
+        chunks = [c for c in (c.strip() for c in body.split(MINIMAX_NS_TOKEN)) if c]
+        for i, chunk in enumerate(chunks):
+            if not chunk.startswith("<"):
+                # Elided opening tag: the value is followed directly by the
+                # closing tag that names it. A closing tag of the enclosing
+                # element is not a child, so that text stays ignored.
+                next_chunk = chunks[i + 1] if i + 1 < len(chunks) else ""
+                gt = next_chunk.find(">", 2)
+                if next_chunk.startswith("</") and gt != -1:
+                    tag = next_chunk[2:gt].strip()
+                    if tag and tag != stack[-1]["tag"]:
+                        self._open_element(stack, tag, chunk)
                 continue
 
             if chunk.startswith("</"):
@@ -564,31 +635,31 @@ class MinimaxM3Detector(BaseFormatDetector):
                 self._assign_child(stack[-1]["value"], frame["tag"], frame["value"])
                 continue
 
-            if chunk.startswith("<"):
-                gt = chunk.index(">")
-                tag = chunk[1:gt].strip()
-                text = chunk[gt + 1 :]
-                parent_frame = stack[-1]
-                if self._is_untyped_schema(parent_frame["schema"]):
-                    self._infer_untyped_container(parent_frame, tag)
-                child_schema = self._get_child_schema(
-                    parent_frame["schema"], tag, parent_frame["value"]
-                )
-
-                if text or self._is_scalar_schema(child_schema):
-                    value = self._convert_leaf_value(text, child_schema)
-                else:
-                    value = self._new_container_for_schema(child_schema)
-                stack.append(
-                    {
-                        "tag": tag,
-                        "schema": child_schema,
-                        "value": value,
-                        "inferred_list": False,
-                    }
-                )
+            gt = chunk.index(">")
+            self._open_element(stack, chunk[1:gt].strip(), chunk[gt + 1 :])
 
         return stack[0]["value"]
+
+    def _open_element(self, stack: List[Dict[str, Any]], tag: str, text: str) -> None:
+        parent_frame = stack[-1]
+        if self._is_untyped_schema(parent_frame["schema"]):
+            self._infer_untyped_container(parent_frame, tag)
+        child_schema = self._get_child_schema(
+            parent_frame["schema"], tag, parent_frame["value"]
+        )
+
+        if text or self._is_scalar_schema(child_schema):
+            value = self._convert_leaf_value(text, child_schema)
+        else:
+            value = self._new_container_for_schema(child_schema)
+        stack.append(
+            {
+                "tag": tag,
+                "schema": child_schema,
+                "value": value,
+                "inferred_list": False,
+            }
+        )
 
     def _is_untyped_schema(self, schema: Any) -> bool:
         # No schema to resolve XML children against, e.g. the members of a

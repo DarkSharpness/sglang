@@ -105,6 +105,20 @@ def _make_tools():
                 },
             ),
         ),
+        Tool(
+            type="function",
+            function=Function(
+                name="save_file",
+                description="Save a file",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "filename": {"type": "string"},
+                        "content": {"type": "string"},
+                    },
+                },
+            ),
+        ),
     ]
 
 
@@ -463,6 +477,147 @@ class TestMinimaxM3Malformed(CustomTestCase):
         result = detector.detect_and_parse(text, self.tools)
         self.assertEqual(len(result.calls), 0)
         self.assertEqual(result.normal_text, text)
+
+
+class TestMinimaxM3ElidedOpeningTag(CustomTestCase):
+    """A parameter whose opening tag is missing: NS + value + NS + "</name>"."""
+
+    def setUp(self):
+        self.tools = _make_tools()
+
+    def _assert_both(self, segments, expected, normal=""):
+        calls, normal_text = _parse_segments(segments, self.tools)
+        self.assertEqual(calls, expected)
+        self.assertEqual(normal_text, normal)
+        self.assertEqual(_stream_segments(segments, self.tools), expected)
+        # Every marker split across chunks.
+        text = _wire(*segments)
+        detector = MinimaxM3Detector()
+        streamed = []
+        for i in range(0, len(text), 3):
+            streamed += detector.parse_streaming_increment(
+                text[i : i + 3], self.tools
+            ).calls
+        self.assertEqual(
+            [
+                {"name": c["name"], "args": json.loads(c["parameters"])}
+                for c in _collect_streamed_tool_calls(streamed)
+            ],
+            expected,
+        )
+
+    def test_elided_first_parameter(self):
+        self._assert_both(
+            (
+                "<tool_call>\n",
+                '<invoke name="save_file">',
+                "offerta.docx",
+                "</filename>",
+                "<content>Hello",
+                "</content>",
+                "</invoke>",
+                "</tool_call>",
+            ),
+            [
+                {
+                    "name": "save_file",
+                    "args": {"filename": "offerta.docx", "content": "Hello"},
+                }
+            ],
+        )
+
+    def test_all_parameters_elided_keep_schema_types(self):
+        self._assert_both(
+            (
+                "<tool_call>",
+                '<invoke name="search">',
+                "pizza",
+                "</query>",
+                "7",
+                "</count>",
+                "true",
+                "</verbose>",
+                "</invoke>",
+                "</tool_call>",
+            ),
+            [
+                {
+                    "name": "search",
+                    "args": {"query": "pizza", "count": 7, "verbose": True},
+                }
+            ],
+        )
+
+    def test_elided_first_child_in_nested_element(self):
+        self._assert_both(
+            (
+                "<tool_call>",
+                '<invoke name="create_event">',
+                "<location>",
+                "NYC",
+                "</city>",
+                "<zip>10001",
+                "</zip>",
+                "</location>",
+                "</invoke>",
+                "</tool_call>",
+            ),
+            [
+                {
+                    "name": "create_event",
+                    "args": {"location": {"city": "NYC", "zip": 10001}},
+                }
+            ],
+        )
+
+    def test_mixed_elided_and_tagged_invokes(self):
+        segments = (
+            "<tool_call>",
+            '<invoke name="save_file">',
+            "offerta.docx",
+            "</filename>",
+            "<content>Hello",
+            "</content>",
+            "</invoke>",
+            '<invoke name="get_weather">',
+            "<city>Seattle",
+            "</city>",
+            "</invoke>",
+            "</tool_call>",
+        )
+        result = MinimaxM3Detector().detect_and_parse(
+            "Saving now. " + _wire(*segments), self.tools
+        )
+        calls = [
+            {"name": c.name, "args": json.loads(c.parameters)} for c in result.calls
+        ]
+        expected = [
+            {
+                "name": "save_file",
+                "args": {"filename": "offerta.docx", "content": "Hello"},
+            },
+            {"name": "get_weather", "args": {"city": "Seattle"}},
+        ]
+        self.assertEqual(result.normal_text, "Saving now. ")
+        self.assertEqual(calls, expected)
+        self.assertEqual(_stream_segments(segments, self.tools), expected)
+
+    def test_parent_closing_tag_is_not_an_elided_child(self):
+        # Inside <location>, the only closing tag after the stray text is the
+        # parent's own, so the text is not recovered as a child.
+        calls, _ = _parse_segments(
+            (
+                "<tool_call>",
+                '<invoke name="create_event">',
+                "<location>",
+                "NYC",
+                "</location>",
+                "</invoke>",
+                "</tool_call>",
+            ),
+            self.tools,
+        )
+        self.assertEqual(calls, [{"name": "create_event", "args": {"location": {}}}])
 
 
 class TestMinimaxM3TopLevelOneOf(CustomTestCase):
