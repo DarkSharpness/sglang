@@ -552,6 +552,11 @@ class Req(ReqDllmMixin):
         # The tree lock this request holds; None while it runs on a session
         # slot's record or holds no lock.
         self.lock: Optional[TreeLock] = None
+        # A state-only lock on the node this request resumed from, kept after
+        # ``lock`` moves to a checkpoint the request published, until the
+        # request ends. A follow-up that diverges inside this request's own
+        # extension can resume only from that state.
+        self.resume_lock: Optional[TreeLock] = None
         # Device/host prefix used to plan the latest L3 lookup. Admission uses
         # it to detect newly exposed storage demand after queue-time eviction.
         self.storage_prefetch_last_match_len: Optional[int] = None

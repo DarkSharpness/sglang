@@ -325,6 +325,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # The tree holds no Mamba state; the cache only frees each request's own slot.
         self.request_mamba_only = params.request_mamba_only
         assert not (self.request_mamba_only and self.is_mamba_enabled)
+        # Running requests whose resumed state ``_pin_resume_state`` keeps
+        # locked, keyed by object id, in pin order.
+        self._resume_pinned_reqs: dict[int, Req] = {}
         # Whether the mamba extra (ping-pong) buffer is enabled.
         self.enable_mamba_extra_buffer = (
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
@@ -1739,6 +1742,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=["req.rid", "checkpointed"])
     def on_release(self, req: Req, *, checkpointed: bool) -> None:
+        self._release_resume_state(req)
         if checkpointed:
             return
         for comp in self._components_tuple:
@@ -1777,9 +1781,62 @@ class UnifiedRadixCache(BasePrefixCache):
         previous_prefix_len = req.kv.cache_protected_len
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
+            # After the final insert, whose path-cap pass had to see it locked.
+            self._release_resume_state(req)
             if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
                 self._touch_prompt_checkpoint(req, previous_prefix_len)
             self._release_request_mamba(req)
+
+    def _pin_resume_state(self, req: Req, new_last_node: NodeId) -> None:
+        """Keep the state the request resumed from locked once its tree lock
+        moves to a checkpoint it published.
+
+        The state lock is single-node, so leaving the admission node unlocks the
+        resumed state while the request still runs, and the per-path cap evicts
+        it at the request's next insert (the final one at the latest). A later
+        turn that diverges inside this request's extension, before the
+        checkpoint it published, can resume only from that state; without it,
+        it re-prefills from the next surviving state, often the root. A
+        checkpoint-deferring tree keeps the admission lock until the request
+        ends, so this matches what it already holds. Only the first move pins.
+        """
+        lock = req.lock
+        state_ct = self.slot_id(TREE_STATE)
+        if (
+            getattr(req, "resume_lock", None) is not None
+            or lock is None
+            or state_ct is None
+            or lock.node == new_last_node
+            or self.tree_core.is_root(lock.node)
+            or state_ct in lock.receipt.skipped_lock_components
+            or envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+        ):
+            return
+        req.resume_lock = self.lock(
+            lock.node,
+            skip_lock_components=tuple(
+                comp.component_type
+                for comp in self._components_tuple
+                if comp.component_type != state_ct
+            ),
+        )
+        self._resume_pinned_reqs[id(req)] = req
+
+    def _release_resume_state(self, req: Req) -> None:
+        # Request stand-ins that never pinned may lack the field.
+        if getattr(req, "resume_lock", None) is not None:
+            self.unlock(req.resume_lock)
+            req.resume_lock = None
+            self._resume_pinned_reqs.pop(id(req), None)
+
+    def release_resume_pins(self) -> int:
+        """Leave every pinned resume state to eviction: a state slot the pool
+        cannot otherwise supply outranks a follow-up's prefix hit. Returns how
+        many pins were dropped."""
+        reqs = list(self._resume_pinned_reqs.values())
+        for req in reqs:
+            self._release_resume_state(req)
+        return len(reqs)
 
     def _touch_prompt_checkpoint(self, req: Req, checkpoint_len: int) -> None:
         # A follow-up needs the window at the prefill checkpoint, even when
@@ -1950,6 +2007,7 @@ class UnifiedRadixCache(BasePrefixCache):
             new_indices[req.kv.cache_protected_len :],
         )
 
+        self._pin_resume_state(req, new_last_node)
         self.unlock(req.lock)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
         # already COW'd to the request's own slot, never read from this node again).

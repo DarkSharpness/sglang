@@ -79,6 +79,9 @@ class _RatioCache:
         # Static pools: the component's slot takes reach the bounded allocator.
         return kv_storage_of(None, self.token_to_kv_pool_allocator)
 
+    def release_resume_pins(self) -> int:
+        return 0
+
     def evict_for_alloc(self, params: KVDemand):
         self.alloc_evict_params.append(params)
         need = params.state_slots

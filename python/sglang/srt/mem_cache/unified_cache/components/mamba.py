@@ -872,6 +872,8 @@ class MambaComponent(TreeComponent):
                         ),
                     )
                     lock.receipt.skipped_lock_components += (ct,)
+            # Resume pins only save a follow-up's re-prefill; give them up first.
+            self.cache.release_resume_pins()
             self.cache.evict_for_alloc(KVDemand(state_slots=1))
             slot = storage.take_state_slots(sub_pool, 1)
         return slot
