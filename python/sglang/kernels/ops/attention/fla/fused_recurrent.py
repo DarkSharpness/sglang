@@ -51,7 +51,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         all = T
         T = eos - bos
     else:
-        bos, eos = i_n * T, i_n * T + T
+        bos = i_n.to(tl.int64) * T
+        eos = bos + T
         all = B * T
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -76,7 +77,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
 
     b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if USE_INITIAL_STATE:
-        p_h0 = h0 + i_nh * V * K + o_v[:, None] * K + o_k[None, :]
+        p_h0 = h0 + i_nh.to(tl.int64) * V * K + o_v[:, None] * K + o_k[None, :]
         b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     for _ in range(0, T):
@@ -119,7 +120,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         p_beta += HV * (V if IS_BETA_HEADWISE else 1)
 
     if STORE_FINAL_STATE:
-        p_ht = ht + i_nh * V * K + o_v[:, None] * K + o_k[None, :]
+        p_ht = ht + i_nh.to(tl.int64) * V * K + o_v[:, None] * K + o_k[None, :]
         tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
@@ -950,7 +951,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
         all = T
         T = eos - bos
     else:
-        bos, eos = i_n * T, i_n * T + T
+        bos = i_n.to(tl.int64) * T
+        eos = bos + T
         all = B * T
     o_k = i_k * BK + tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
