@@ -211,8 +211,11 @@ class DetokenizeState(msgspec.Struct):
         surr_text: str,
         finished_reason: Optional[Dict],
         trim_matched_stop: Callable,
+        stop_end_window: Optional[int] = None,
     ) -> str:
-        """Advance by one row's decoded texts; return the text to send."""
+        """Advance by one row's decoded texts; return the text to send.
+
+        stop_end_window is passed to trim_matched_stop on the finished row."""
         new_text = read_text[len(surr_text) :]
         if finished_reason is None:
             # Streaming. Invariant: sent_offset >= decoded_text_len. The
@@ -240,6 +243,7 @@ class DetokenizeState(msgspec.Struct):
             self.get_decoded_text() + new_text,
             finished_reason,
             self.header.no_stop_trim,
+            stop_end_window,
         )
         incremental_output = output_str[self.sent_offset :]
         self.sent_offset = len(output_str)

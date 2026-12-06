@@ -172,8 +172,19 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             self.soft_watchdog.feed()
 
     def trim_matched_stop(
-        self, output: Union[str, List[int]], finished_reason: Dict, no_stop_trim: bool
+        self,
+        output: Union[str, List[int]],
+        finished_reason: Dict,
+        no_stop_trim: bool,
+        stop_end_window: Optional[int] = None,
     ):
+        """Trim the matched stop from a finished output.
+
+        stop_end_window, when set, is the text length of the last output
+        token: the scheduler finished when the stop completed in that token,
+        so the cut point is a copy ending there, never an earlier copy (one
+        inside the reasoning, which the scheduler does not match).
+        """
         if not finished_reason:
             return output
 
@@ -185,7 +196,11 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
 
         # Trim stop str.
         if isinstance(matched, str) and isinstance(output, str):
-            pos = output.find(matched)
+            search_from = 0
+            if stop_end_window is not None:
+                # One character of slack for decode differences at the edge.
+                search_from = max(len(output) - stop_end_window - len(matched), 0)
+            pos = output.find(matched, search_from)
             if pos == -1:
                 return output
             end = pos + len(matched)
@@ -363,10 +378,36 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                     surr_text=surr_texts[i],
                     finished_reason=finished_reason,
                     trim_matched_stop=self.trim_matched_stop,
+                    stop_end_window=self._stop_end_window(recv_obj, i, s),
                 )
             )
 
         return output_strs
+
+    def _stop_end_window(
+        self, recv_obj: BatchTokenIDOutput, i: int, s: DetokenizeState
+    ) -> Optional[int]:
+        """Text length of the last output token, for a row finished by a stop
+        string or regex in a request with reasoning; None for any other row."""
+        finished_reason = recv_obj.finished_reasons[i]
+        if not finished_reason or not isinstance(finished_reason.get("matched"), str):
+            return None
+        reasoning_tokens = recv_obj.reasoning_tokens
+        if not reasoning_tokens or reasoning_tokens[i] <= 0:
+            return None
+        beam_outputs = recv_obj.beam_search_output
+        if beam_outputs is not None and beam_outputs[i] is not None:
+            return None
+        ids = s.decode_ids
+        if not ids:
+            return None
+        # Decode the last token after its predecessor, as in the full text.
+        with_last, without_last = self._grouped_batch_decode(
+            [ids[-2:], ids[-2:-1]],
+            [s.header.skip_special_tokens] * 2,
+            [s.header.spaces_between_special_tokens] * 2,
+        )
+        return max(len(with_last) - len(without_last), 0)
 
     @staticmethod
     def _b64_encode_per_request(

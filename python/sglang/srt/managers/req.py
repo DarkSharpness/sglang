@@ -73,7 +73,10 @@ from sglang.srt.observability.req_time_stats import (
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_serving, get_spec
 from sglang.srt.sampling.logit_bias import LogitBiasEntries
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    SamplingParams,
+    get_request_stop_after_reasoning,
+)
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 from sglang.srt.utils.weight_versions import (
@@ -1220,7 +1223,27 @@ class Req(ReqDllmMixin):
         self.detokenize_header_sent = True
         return due
 
+    def _stop_match_start(self) -> Optional[int]:
+        """First output index a stop string or regex may match; None while the
+        whole output is still reasoning.
+
+        Stops delimit the answer, so for a request the serving layer marked
+        (its reasoning parser's answer starts at the think end), text the model
+        writes while reasoning, such as a draft of the delimited answer, must
+        not finish the request. Any other request matches every output token.
+        """
+        if not get_request_stop_after_reasoning(self.sampling_params.custom_params):
+            return 0
+        if self._is_reasoning_over:
+            return min(self.reasoning_tokens, len(self.output_ids))
+        if self._think_end_matcher is not None:
+            return None
+        return 0
+
     def _stop_match_tail_len(self, new_accepted_len: int) -> int:
+        start = self._stop_match_start()
+        if start is None:
+            return 0
         max_len_tail_str = max(
             self.sampling_params.stop_str_max_len + 1,
             self.sampling_params.stop_regex_max_len + 1,
@@ -1228,7 +1251,8 @@ class Req(ReqDllmMixin):
         # Cover all newly accepted tokens so an early stop string is not missed
         # when speculative decoding accepts multiple tokens per step.
         return min(
-            max_len_tail_str + max(new_accepted_len - 1, 0), len(self.output_ids)
+            max_len_tail_str + max(new_accepted_len - 1, 0),
+            len(self.output_ids) - start,
         )
 
     def tail_str(self, new_accepted_len: int = 1) -> str:
@@ -1240,6 +1264,8 @@ class Req(ReqDllmMixin):
             return ""
 
         tail_len = self._stop_match_tail_len(new_accepted_len)
+        if tail_len == 0:
+            return ""
         return self.tokenizer.decode(self.output_ids[-tail_len:])
 
     def check_match_stop_str_prefix(self) -> bool:
@@ -1332,6 +1358,13 @@ class Req(ReqDllmMixin):
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
+            start = self._stop_match_start()
+            if start is None:
+                # The whole output is still reasoning.
+                return False
+            if self._stop_match_tail_len(new_accepted_len) == 0:
+                # Nothing after the reasoning yet.
+                return False
             tail_str = self.tail_str(new_accepted_len)
 
             # Check stop strings

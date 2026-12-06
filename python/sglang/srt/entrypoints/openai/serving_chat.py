@@ -142,6 +142,7 @@ from sglang.srt.parser.template_detection import detect_inline_system_support
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
+    set_request_stop_after_reasoning,
 )
 from sglang.srt.utils.json_response import model_json_response
 from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
@@ -1285,6 +1286,12 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
+        )
+        set_request_stop_after_reasoning(
+            sampling_params,
+            self._stops_match_after_reasoning(
+                request, processed_messages.require_reasoning, sampling_params
+            ),
         )
 
         # Handle single vs multiple requests
@@ -3664,6 +3671,41 @@ class OpenAIServingChat(OpenAIServingBase):
         return (request.chat_template_kwargs or {}).get(
             "thinking", envs.SGLANG_DEFAULT_THINKING.get()
         )
+
+    def _stops_match_after_reasoning(
+        self,
+        request: ChatCompletionRequest,
+        require_reasoning: bool,
+        sampling_params: dict[str, Any],
+    ) -> bool:
+        """Whether the request's stops should match only the answer.
+
+        Only where the reasoning parser returns as answer exactly the text
+        after the think end the scheduler tracks: reasoning forced and
+        separated, a detector that starts the answer at the think end, and no
+        option that makes text before it answer (a continued assistant
+        message, a prompt that closed the reasoning, forced non-empty content).
+        Encoded chat formats parse output their own way and keep matching all
+        output.
+        """
+        if not (sampling_params.get("stop") or sampling_params.get("stop_regex")):
+            return False
+        starts_at_think_end = getattr(
+            type(self._reasoning_detector), "answer_starts_at_think_end", None
+        )
+        if (
+            not require_reasoning
+            or not request.separate_reasoning
+            or self._encoding_adapter is not None
+            or starts_at_think_end is None
+            or not starts_at_think_end()
+            or getattr(self._reasoning_detector, "_force_nonempty_content", False)
+        ):
+            return False
+        if request.continue_final_message or request._prompt_closed_reasoning:
+            return False
+        chat_template_kwargs = request.chat_template_kwargs or {}
+        return chat_template_kwargs.get("force_nonempty_content") is not True
 
     def _get_reasoning_from_request(self, request: ChatCompletionRequest) -> bool:
         """Determine whether reasoning mode should be enabled for this request.

@@ -320,5 +320,79 @@ class TestDetokenizeState(CustomTestCase):
             self.assertEqual(out.output_strs, ["8."])
 
 
+class TestStopTrimAfterReasoning(CustomTestCase):
+    """The scheduler matches stop strings only after the reasoning, so the
+    detokenizer must cut at the answer's stop, not at a copy of it inside the
+    reasoning."""
+
+    def setUp(self) -> None:
+        self.enterContext(get_context().override_server_args(kv_canary="none"))
+
+    @staticmethod
+    def _finish(out, reasoning_tokens, matched="5."):
+        out.finished_reasons = [{"type": "stop", "matched": matched}]
+        out.reasoning_tokens = [reasoning_tokens]
+        return out
+
+    def test_stop_copy_in_reasoning_is_not_the_cut_point(self):
+        # reasoning: "5.6." + think end | answer: "7.5." -> answer "7."
+        for no_stop_trim, expected in ((False, "5.6.7."), (True, "5.6.7.5.")):
+            with self.subTest(no_stop_trim=no_stop_trim):
+                detok = _detokenizer()
+                header = _header([1])
+                if no_stop_trim:
+                    header = DetokenizeHeader(
+                        prompt_tail_ids=header.prompt_tail_ids,
+                        skip_special_tokens=True,
+                        spaces_between_special_tokens=True,
+                        no_stop_trim=True,
+                        http_worker_ipc="worker-a",
+                    )
+                out = detok.handle_batch_token_id_out(
+                    self._finish(
+                        _output({}, [("r", [5, 6, SPECIAL, 7, 5], header, True)]),
+                        reasoning_tokens=3,
+                    )
+                )
+                self.assertEqual(out.output_strs, [expected])
+
+    def test_streamed_reasoning_then_stop_in_answer(self):
+        detok = _detokenizer()
+        sent = {}
+        first = detok.handle_batch_token_id_out(
+            _output(sent, [("r", [5, 6], _header([1]), False)])
+        )
+        last = detok.handle_batch_token_id_out(
+            self._finish(
+                _output(sent, [("r", [SPECIAL, 7, 5], None, True)]),
+                reasoning_tokens=3,
+            )
+        )
+        self.assertEqual(first.output_strs + last.output_strs, ["5.6.", "7."])
+
+    def test_regex_source_in_reasoning_is_not_the_cut_point(self):
+        # A stop regex records its pattern as `matched`; the answer's match
+        # ("8.") differs from the pattern text, which appears in the reasoning.
+        detok = _detokenizer()
+        out = detok.handle_batch_token_id_out(
+            self._finish(
+                _output({}, [("r", [5, 6, SPECIAL, 7, 8], _header([1]), True)]),
+                reasoning_tokens=3,
+                matched="5.",
+            )
+        )
+        self.assertEqual(out.output_strs, ["5.6.7.8."])
+
+    def test_without_reasoning_the_first_stop_is_the_cut_point(self):
+        detok = _detokenizer()
+        out = detok.handle_batch_token_id_out(
+            self._finish(
+                _output({}, [("r", [7, 5, 6], _header([1]), True)]),
+                reasoning_tokens=0,
+            )
+        )
+        self.assertEqual(out.output_strs, ["7."])
+
+
 if __name__ == "__main__":
     unittest.main()

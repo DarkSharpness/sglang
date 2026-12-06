@@ -146,6 +146,30 @@ def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> No
     sampling_params["custom_params"] = custom_params
 
 
+# Private transport, like the keys above: the serving layer marks a request
+# whose reasoning parser starts the answer at the think end, so the scheduler
+# matches its stop strings and regexes only after the reasoning.
+REQUEST_STOP_AFTER_REASONING_KEY = "__sglang_stop_after_reasoning"
+
+
+def get_request_stop_after_reasoning(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return (
+        isinstance(custom_params, dict)
+        and custom_params.get(REQUEST_STOP_AFTER_REASONING_KEY) is True
+    )
+
+
+def set_request_stop_after_reasoning(sampling_params: Dict, enabled: bool) -> None:
+    """Mark a request whose stops match only the answer after the reasoning."""
+    if not enabled:
+        return
+    custom_params = dict(sampling_params.get("custom_params") or {})
+    custom_params[REQUEST_STOP_AFTER_REASONING_KEY] = True
+    sampling_params["custom_params"] = custom_params
+
+
 def validate_custom_params(custom_params: Any) -> None:
     if custom_params is None:
         return

@@ -138,6 +138,35 @@ class BaseReasoningFormatDetector:
     def get_answer_frame(self) -> Optional[AnswerFrame]:
         return None
 
+    # Set by detectors whose format, with reasoning forced, has no answer
+    # before the think end (see answer_starts_at_think_end).
+    answer_follows_think_end = False
+
+    @classmethod
+    def answer_starts_at_think_end(cls) -> bool:
+        """Whether, with reasoning forced, the answer starts right after the
+        think end, the token ids the scheduler tracks; a tool start before it
+        opens a tool call. Only for detectors that declare it and keep the base
+        parsing and think-end ids; a detector that parses its own format
+        (channels, markers that make earlier text answer) may start the answer
+        elsewhere.
+        """
+        if not cls.answer_follows_think_end:
+            return False
+        base = BaseReasoningFormatDetector
+        return all(
+            getattr(cls, name) is getattr(base, name)
+            for name in (
+                "detect_and_parse",
+                "_detect_and_parse_impl",
+                "parse_streaming_increment",
+                "_parse_streaming_increment_impl",
+                "finish",
+                "get_think_end_token_ids",
+                "get_think_end_lookahead_id",
+            )
+        )
+
     def _maybe_apply_force_nonempty_content(
         self, ret: StreamingParseResult
     ) -> StreamingParseResult:
@@ -588,6 +617,8 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         stream_reasoning (bool): If False, accumulates reasoning content until the end tag.
             If True, streams reasoning content as it arrives.
     """
+
+    answer_follows_think_end = True
 
     def __init__(
         self,
@@ -1099,6 +1130,8 @@ class Glm45Detector(BaseReasoningFormatDetector):
             If True, streams reasoning content as it arrives.
     """
 
+    answer_follows_think_end = True
+
     def __init__(
         self,
         stream_reasoning: bool = True,
@@ -1469,6 +1502,8 @@ class HunyuanDetector(BaseReasoningFormatDetector):
     Like Glm45Detector but uses ``<tool_calls>`` (plural) as the tool start token.
     """
 
+    answer_follows_think_end = True
+
     def __init__(
         self,
         stream_reasoning: bool = True,
@@ -1725,6 +1760,8 @@ DSV4_DSML_TOKEN = "｜DSML｜"
 
 
 class DeepSeekV4Detector(BaseReasoningFormatDetector):
+    answer_follows_think_end = True
+
     def __init__(
         self,
         stream_reasoning: bool = True,

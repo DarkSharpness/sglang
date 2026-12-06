@@ -9,7 +9,10 @@ import unittest
 from array import array
 
 from sglang.srt.managers.req import Req
-from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.sampling.sampling_params import (
+    REQUEST_STOP_AFTER_REASONING_KEY,
+    SamplingParams,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
@@ -138,6 +141,80 @@ class TestStopStrSpeculative(unittest.TestCase):
         req.update_finish_state(new_accepted_len=3)
         self.assertTrue(req.finished())
         self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
+        self.assertEqual(req.finished_len, 2)
+
+
+THINK_END_ID = 80
+ID_TO_TEXT[THINK_END_ID] = "</think>"
+
+
+def _feed(req, ids, step, think_end_ids=(THINK_END_ID,)):
+    """Commit ids step tokens at a time, tracking reasoning before the finish
+    check as the batch result processor does."""
+    for pos in range(0, len(ids), step):
+        chunk = ids[pos : pos + step]
+        req.output_ids.extend(chunk)
+        req.update_reasoning_tokens(chunk, list(think_end_ids))
+        req.update_finish_state(new_accepted_len=len(chunk))
+        if req.finished():
+            return
+
+
+class TestStopStrAfterReasoning(unittest.TestCase):
+    """For a request serving marked (its parser starts the answer at the think
+    end), a stop string the model writes while reasoning must not finish it:
+    stops delimit the answer."""
+
+    def _req(self, mark=True, **kwargs):
+        req = _make_req([], **kwargs)
+        req.require_reasoning = True
+        if mark:
+            req.sampling_params.custom_params = {REQUEST_STOP_AFTER_REASONING_KEY: True}
+        return req
+
+    def test_stop_in_reasoning_is_ignored(self):
+        for step in (1, 3, 8):
+            with self.subTest(step=step):
+                req = self._req(stop=["STOP"])
+                # reasoning: a b STOP c </think> | answer: d STOP e
+                _feed(req, [10, 11, STOP_ID, 12, THINK_END_ID, 13, STOP_ID, 14], step)
+                self.assertTrue(req.finished())
+                self.assertEqual(req.finished_reason.matched, "STOP")
+                self.assertEqual(req.finished_len, 7)
+
+    def test_stop_only_in_reasoning_never_fires(self):
+        req = self._req(stop=["STOP"])
+        _feed(req, [10, STOP_ID, 11], 1)
+        self.assertFalse(req.finished())
+        self.assertFalse(req.check_match_stop_str_prefix())
+
+    def test_stop_regex_in_reasoning_is_ignored(self):
+        req = self._req(stop_regex=[r"S.OP"])
+        _feed(req, [10, STOP_ID, THINK_END_ID, 11, STOP_ID, 12], 6)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 5)
+
+    def test_unmarked_request_matches_reasoning_too(self):
+        req = self._req(mark=False, stop=["STOP"])
+        _feed(req, [10, STOP_ID, THINK_END_ID, 11, STOP_ID], 1)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 2)
+
+    def test_marked_request_without_think_end_ids_matches_everything(self):
+        # No tracked think end (the parser has no usable ids): nothing gates.
+        req = self._req(stop=["STOP"])
+        for token in [10, STOP_ID]:
+            req.output_ids.append(token)
+            req.update_finish_state()
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 2)
+
+    def test_without_reasoning_tracking_stop_still_matches_everything(self):
+        req = _make_req([], stop=["STOP"])
+        for token in [10, STOP_ID]:
+            req.output_ids.append(token)
+            req.update_finish_state()
+        self.assertTrue(req.finished())
         self.assertEqual(req.finished_len, 2)
 
 
