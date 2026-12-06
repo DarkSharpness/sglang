@@ -46,7 +46,11 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
-from sglang.srt.layers.quantization.utils import is_layer_skipped
+from sglang.srt.layers.quantization.utils import (
+    block_scale_interleave_experts,
+    gather_expert_rows,
+    is_layer_skipped,
+)
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
     get_exec,
@@ -119,9 +123,6 @@ def _prepare_flashinfer_mxfp8_activations(
 
 
 if is_flashinfer_available():
-    from flashinfer import (
-        nvfp4_block_scale_interleave,
-    )
     from flashinfer.fused_moe.core import (
         get_w2_permute_indices_with_cache,
     )
@@ -193,6 +194,90 @@ def _get_flashinfer_mxfp4_device_permute_indices(
         )
 
     return cached_device_indices
+
+
+def _shuffle_mxfp4_experts_for_trtllm(
+    *,
+    w13_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w13_bias: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+    w2_bias: torch.Tensor,
+    gate_up_interleaved: bool,
+) -> Tuple[torch.Tensor, ...]:
+    """Lay out MXFP4 expert weights, block scales and biases for trtllm-gen.
+
+    Returns (w13, w13_scale, w2, w2_scale, w13_bias, w2_bias); weights are uint8
+    [E, N, K], scales are interleaved uint8 [E, N, K_sf], biases [E, N].
+    """
+    num_experts = w13_weight.shape[0]
+    num_w13_rows = w13_weight.shape[-2]
+    if gate_up_interleaved:
+        # Swap w1 and w3 as the definition of
+        # swiglu is different in the trtllm-gen
+        w13_row_order = torch.arange(num_w13_rows) ^ 1
+    else:
+        # Non-interleaved layout (e.g. K3 Latent MoE): first half = gate
+        # (w1), second half = up (w3). The trtllm-gen fused gated-act
+        # epilogue wants rows interleaved as (up_i, gate_i) PAIRS -
+        # the layout get_reorder_rows_for_gated_act_gemm_row_indices
+        # produces from [linear; gate] halves, and what the
+        # interleaved branch above arrives at by swapping row pairs.
+        # A plain halves swap keeps rows blocked and pairs up_i with
+        # up_{i+1}, which scrambles the gated activation.
+        half = num_w13_rows // 2
+        w13_row_order = torch.empty(2 * half, dtype=torch.long)
+        w13_row_order[0::2] = torch.arange(half) + half  # up (w3)
+        w13_row_order[1::2] = torch.arange(half)  # gate (w1)
+    w13_row_order = w13_row_order.to(w13_weight.device)
+
+    # The row reorder is folded into the transposed-mma shuffle, so every tensor
+    # is gathered once for all experts.
+    epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
+    w13_weight_perm = w13_row_order[
+        _get_flashinfer_mxfp4_device_permute_indices(
+            w13_weight[0].view(torch.uint8), epilogue_tile_m
+        )
+    ]
+    w13_scale_perm = w13_row_order[
+        _get_flashinfer_mxfp4_device_permute_indices(
+            w13_weight_scale[0].view(torch.uint8),
+            epilogue_tile_m,
+            num_elts_per_sf=16,
+        )
+    ]
+    w13_bias_perm = w13_row_order[
+        _get_flashinfer_mxfp4_device_permute_indices(
+            w13_bias[0].reshape(-1, 1), epilogue_tile_m
+        ).reshape(-1)
+    ]
+    w2_weight_perm = _get_flashinfer_mxfp4_device_permute_indices(
+        w2_weight[0].view(torch.uint8), epilogue_tile_m
+    )
+    w2_scale_perm = _get_flashinfer_mxfp4_device_permute_indices(
+        w2_weight_scale[0].view(torch.uint8),
+        epilogue_tile_m,
+        num_elts_per_sf=16,
+    )
+    w2_bias_perm = _get_flashinfer_mxfp4_device_permute_indices(
+        w2_bias[0].reshape(-1, 1), epilogue_tile_m
+    ).reshape(-1)
+
+    w13_scale_out = block_scale_interleave_experts(
+        gather_expert_rows(w13_weight_scale, w13_scale_perm)
+    ).reshape(w13_weight_scale.shape)
+    w2_scale_out = block_scale_interleave_experts(
+        gather_expert_rows(w2_weight_scale, w2_scale_perm)
+    ).reshape(w2_weight_scale.shape)
+    return (
+        gather_expert_rows(w13_weight, w13_weight_perm),
+        w13_scale_out,
+        gather_expert_rows(w2_weight, w2_weight_perm),
+        w2_scale_out,
+        w13_bias[:, w13_bias_perm].contiguous().reshape(num_experts, -1),
+        w2_bias[:, w2_bias_perm].contiguous().reshape(num_experts, -1),
+    )
 
 
 if TYPE_CHECKING:
@@ -919,152 +1004,35 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w13_bias = layer.w13_weight_bias.data.to(torch.float32)
             w2_bias = layer.w2_weight_bias.data.to(torch.float32)
 
-            # Swap w1 and w3 as the definition of
-            # swiglu is different in the trtllm-gen
-            def swap_every_two_rows(x, axis=-1):
-                shape = x.shape
-                if axis < 0:
-                    axis = len(shape) + axis
-
-                # Create a new shape with pairs swapped along specified axis
-                new_shape = list(shape)
-                new_shape[axis] = shape[axis] // 2
-                new_shape.insert(axis + 1, 2)
-
-                # Reshape to expose pairs, swap them, and reshape back
-                x = x.reshape(*new_shape)
-                x = x.flip(axis + 1)
-                new_shape = list(shape)
-                return x.reshape(*new_shape)
-
-            if getattr(layer.moe_runner_config, "gate_up_interleaved", True):
-                w13_weight_scale = swap_every_two_rows(w13_weight_scale, -2)
-                w13_weight = swap_every_two_rows(w13_weight, -2)
-                w13_bias = swap_every_two_rows(w13_bias, -1)
-            else:
-                # Non-interleaved layout (e.g. K3 Latent MoE): first half = gate
-                # (w1), second half = up (w3). The trtllm-gen fused gated-act
-                # epilogue wants rows interleaved as (up_i, gate_i) PAIRS -
-                # the layout get_reorder_rows_for_gated_act_gemm_row_indices
-                # produces from [linear; gate] halves, and what the
-                # interleaved branch above arrives at via swap_every_two_rows.
-                # A plain halves swap keeps rows blocked and pairs up_i with
-                # up_{i+1}, which scrambles the gated activation.
-                half = w13_weight.shape[-2] // 2
-                pair_idx = torch.empty(2 * half, dtype=torch.long)
-                pair_idx[0::2] = torch.arange(half) + half  # up (w3)
-                pair_idx[1::2] = torch.arange(half)  # gate (w1)
-                w13_weight = w13_weight[..., pair_idx, :].contiguous()
-                w13_weight_scale = w13_weight_scale[..., pair_idx, :].contiguous()
-                w13_bias = w13_bias[..., pair_idx].contiguous()
-
-            # Shuffle weights and scaling factors for transposed mma output
-            gemm1_weights_mxfp4_shuffled = []
-            gemm1_scales_mxfp4_shuffled = []
-            gemm2_weights_mxfp4_shuffled = []
-            gemm2_scales_mxfp4_shuffled = []
-            gemm1_bias_shuffled = []
-            gemm2_bias_shuffled = []
-            epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
-            w13_weight_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w13_weight[0].view(torch.uint8),
-                epilogue_tile_m,
-            )
-            w13_scale_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w13_weight_scale[0].view(torch.uint8),
-                epilogue_tile_m,
-                num_elts_per_sf=16,
-            )
-            w13_bias_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w13_bias[0].reshape(-1, 1),
-                epilogue_tile_m,
-            )
-
-            w2_weight_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w2_weight[0].view(torch.uint8),
-                epilogue_tile_m,
-            )
-            w2_scale_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w2_weight_scale[0].view(torch.uint8),
-                epilogue_tile_m,
-                num_elts_per_sf=16,
-            )
-            w2_bias_permute_indices = _get_flashinfer_mxfp4_device_permute_indices(
-                w2_bias[0].reshape(-1, 1),
-                epilogue_tile_m,
-            )
-
-            for i in range(E):
-                gemm1_weights_mxfp4_shuffled.append(
-                    w13_weight[i]
-                    .view(torch.uint8)[w13_weight_permute_indices]
-                    .contiguous()
-                )
-
-                gemm1_scales_mxfp4_shuffled.append(
-                    nvfp4_block_scale_interleave(
-                        w13_weight_scale[i]
-                        .view(torch.uint8)[w13_scale_permute_indices]
-                        .contiguous()
-                    )
-                )
-
-                gemm1_bias_shuffled.append(
-                    w13_bias[i].reshape(-1, 1)[w13_bias_permute_indices].contiguous()
-                )
-
-                gemm2_weights_mxfp4_shuffled.append(
-                    w2_weight[i]
-                    .view(torch.uint8)[w2_weight_permute_indices]
-                    .contiguous()
-                )
-
-                gemm2_scales_mxfp4_shuffled.append(
-                    nvfp4_block_scale_interleave(
-                        w2_weight_scale[i]
-                        .view(torch.uint8)[w2_scale_permute_indices]
-                        .contiguous()
-                    )
-                )
-
-                gemm2_bias_shuffled.append(
-                    w2_bias[i].reshape(-1, 1)[w2_bias_permute_indices].contiguous()
-                )
-
-            w13_weight = torch.stack(gemm1_weights_mxfp4_shuffled)
-            w13_weight_scale = (
-                torch.stack(gemm1_scales_mxfp4_shuffled)
-                .reshape(
-                    E,
-                    2 * self.intermediate_size_per_partition,
-                    self.hidden_size // sf_block_size,
-                )
-                .view(torch.float8_e4m3fn)
-            )
-
-            w2_weight = torch.stack(gemm2_weights_mxfp4_shuffled)
-            w2_weight_scale = (
-                torch.stack(gemm2_scales_mxfp4_shuffled)
-                .reshape(
-                    E,
-                    self.hidden_size,
-                    self.intermediate_size_per_partition // sf_block_size,
-                )
-                .view(torch.float8_e4m3fn)
+            (
+                w13_weight,
+                w13_weight_scale,
+                w2_weight,
+                w2_weight_scale,
+                w13_bias,
+                w2_bias,
+            ) = _shuffle_mxfp4_experts_for_trtllm(
+                w13_weight=w13_weight,
+                w13_weight_scale=w13_weight_scale,
+                w13_bias=w13_bias,
+                w2_weight=w2_weight,
+                w2_weight_scale=w2_weight_scale,
+                w2_bias=w2_bias,
+                gate_up_interleaved=getattr(
+                    layer.moe_runner_config, "gate_up_interleaved", True
+                ),
             )
 
             layer.w13_weight = Parameter(w13_weight, requires_grad=False)
-            layer.w13_weight_scale = Parameter(w13_weight_scale, requires_grad=False)
+            layer.w13_weight_scale = Parameter(
+                w13_weight_scale.view(torch.float8_e4m3fn), requires_grad=False
+            )
             layer.w2_weight = Parameter(w2_weight, requires_grad=False)
-            layer.w2_weight_scale = Parameter(w2_weight_scale, requires_grad=False)
-            layer.w13_weight_bias = Parameter(
-                torch.stack(gemm1_bias_shuffled).reshape(E, -1),
-                requires_grad=False,
+            layer.w2_weight_scale = Parameter(
+                w2_weight_scale.view(torch.float8_e4m3fn), requires_grad=False
             )
-            layer.w2_weight_bias = Parameter(
-                torch.stack(gemm2_bias_shuffled).reshape(E, -1),
-                requires_grad=False,
-            )
+            layer.w13_weight_bias = Parameter(w13_bias, requires_grad=False)
+            layer.w2_weight_bias = Parameter(w2_bias, requires_grad=False)
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 cuda_mxfp4_decode_moe_supported,
                 reserve_trtllm_mxfp4_moe_workspace,

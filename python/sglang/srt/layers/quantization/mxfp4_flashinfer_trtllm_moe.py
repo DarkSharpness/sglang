@@ -28,7 +28,6 @@ _MXFP8_QUANTIZE_BACKEND = "cute-dsl" if get_platform().is_sm100 else "cuda"
 
 if is_flashinfer_available():
     from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
-    from flashinfer.fp4_quantization import block_scale_interleave
     from flashinfer.fused_moe import (
         trtllm_fp4_block_scale_moe,
         trtllm_fp4_block_scale_routed_moe,
@@ -99,6 +98,58 @@ def _pad_intermediate_size(layer: Module) -> None:
         "compute and memory. Use this TP MoE configuration with caution and "
         "benchmark it against a TP/EP configuration that avoids padding."
     )
+
+
+def _shuffle_experts_official(
+    *,
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    epilogue_tile_m: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reorder W13 from [w1, w3] to [w3, w1] and shuffle every expert at once.
+
+    Returns uint8 weights [E, N, K] and flat interleaved uint8 scales [E * N * K_sf].
+    """
+    from sglang.srt.layers.quantization.utils import (
+        block_scale_interleave_experts,
+        gather_expert_rows,
+    )
+
+    cache: dict = {}
+    half = w13.shape[1] // 2
+    # [w1, w3] -> [w3, w1], folded into the shuffle permutation.
+    w13_halves_swap = torch.cat([torch.arange(half, 2 * half), torch.arange(half)]).to(
+        w13.device
+    )
+
+    w13_perm = w13_halves_swap[
+        _maybe_get_cached_w3_w1_permute_indices(
+            cache, w13[0].view(torch.uint8), epilogue_tile_m
+        ).to(w13.device)
+    ]
+    w13_sf_perm = w13_halves_swap[
+        _maybe_get_cached_w3_w1_permute_indices(
+            cache, w13_scale[0].view(torch.uint8), epilogue_tile_m, num_elts_per_sf=16
+        ).to(w13.device)
+    ]
+    w2_perm = get_w2_permute_indices_with_cache(
+        cache, w2[0].view(torch.uint8), epilogue_tile_m
+    )
+    w2_sf_perm = get_w2_permute_indices_with_cache(
+        cache, w2_scale[0].view(torch.uint8), epilogue_tile_m, num_elts_per_sf=16
+    )
+
+    w13_scale_out = block_scale_interleave_experts(
+        gather_expert_rows(w13_scale, w13_sf_perm)
+    )
+    w2_scale_out = block_scale_interleave_experts(
+        gather_expert_rows(w2_scale, w2_sf_perm)
+    )
+    w13_out = gather_expert_rows(w13, w13_perm)
+    w2_out = gather_expert_rows(w2, w2_perm)
+    return w13_out, w13_scale_out, w2_out, w2_scale_out
 
 
 def routed_hidden_size(layer: Module) -> int:
@@ -246,12 +297,6 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         _pad_intermediate_size(layer)
 
-        w13_w, w13_s = reorder_w1w3_to_w3w1(
-            layer.w13_weight.data, layer.w13_weight_scale_inv.data
-        )
-        layer.w13_weight = Parameter(w13_w, requires_grad=False)
-        layer.w13_weight_scale_inv = Parameter(w13_s, requires_grad=False)
-
         log_info_on_rank0(
             logger,
             f"Shuffling FP4 expert weights for TRT-LLM MxFP4 kernel "
@@ -269,73 +314,50 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             w2_scale = w2_scale.to(torch.float8_e8m0fnu)
 
         epilogue_tile_m = 128
-        g1_w, g1_s, g2_w, g2_s = [], [], [], []
         if _USE_OFFICIAL_SHUFFLE:
-            cache: dict = {}
-            for i in range(num_experts):
-                w13_u8 = w13[i].view(torch.uint8)
-                w13_s_u8 = w13_scale[i].view(torch.uint8)
-                w2_u8 = w2[i].view(torch.uint8)
-                w2_s_u8 = w2_scale[i].view(torch.uint8)
-
-                perm = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_u8,
-                    epilogue_tile_m,
-                )
-                g1_w.append(w13_u8[perm.to(w13_u8.device)].contiguous())
-                perm_sf = _maybe_get_cached_w3_w1_permute_indices(
-                    cache,
-                    w13_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g1_s.append(
-                    block_scale_interleave(
-                        w13_s_u8[perm_sf.to(w13_s_u8.device)].contiguous()
-                    )
-                )
-
-                perm = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_u8,
-                    epilogue_tile_m,
-                )
-                g2_w.append(w2_u8[perm.to(w2_u8.device)].contiguous())
-                perm_sf = get_w2_permute_indices_with_cache(
-                    cache,
-                    w2_s_u8,
-                    epilogue_tile_m,
-                    num_elts_per_sf=16,
-                )
-                g2_s.append(
-                    block_scale_interleave(
-                        w2_s_u8[perm_sf.to(w2_s_u8.device)].contiguous()
-                    )
-                )
+            g1_w, g1_s, g2_w, g2_s = _shuffle_experts_official(
+                w13=w13,
+                w13_scale=w13_scale,
+                w2=w2,
+                w2_scale=w2_scale,
+                epilogue_tile_m=epilogue_tile_m,
+            )
         else:
-            for i in range(num_experts):
-                g1_w.append(shuffle_matrix_a(w13[i].view(torch.uint8), epilogue_tile_m))
-                g1_s.append(
+            # Reorder bytes: torch.cat has no CUDA kernel for float8_e8m0fnu.
+            w13, w13_scale = reorder_w1w3_to_w3w1(w13, w13_scale.view(torch.uint8))
+            g1_w = torch.stack(
+                [
+                    shuffle_matrix_a(w13[i].view(torch.uint8), epilogue_tile_m)
+                    for i in range(num_experts)
+                ]
+            )
+            g1_s = torch.stack(
+                [
                     shuffle_matrix_sf_a(w13_scale[i].view(torch.uint8), epilogue_tile_m)
-                )
-                g2_w.append(shuffle_matrix_a(w2[i].view(torch.uint8), epilogue_tile_m))
-                g2_s.append(
+                    for i in range(num_experts)
+                ]
+            )
+            g2_w = torch.stack(
+                [
+                    shuffle_matrix_a(w2[i].view(torch.uint8), epilogue_tile_m)
+                    for i in range(num_experts)
+                ]
+            )
+            g2_s = torch.stack(
+                [
                     shuffle_matrix_sf_a(w2_scale[i].view(torch.uint8), epilogue_tile_m)
-                )
+                    for i in range(num_experts)
+                ]
+            )
 
-        layer.w13_weight = Parameter(torch.stack(g1_w), requires_grad=False)
+        layer.w13_weight = Parameter(g1_w, requires_grad=False)
         layer.w13_weight_scale_inv = Parameter(
-            torch.stack(g1_s)
-            .view(torch.float8_e4m3fn)
-            .reshape(num_experts, w13.shape[1], -1),
+            g1_s.view(torch.float8_e4m3fn).reshape(num_experts, w13.shape[1], -1),
             requires_grad=False,
         )
-        layer.w2_weight = Parameter(torch.stack(g2_w), requires_grad=False)
+        layer.w2_weight = Parameter(g2_w, requires_grad=False)
         layer.w2_weight_scale_inv = Parameter(
-            torch.stack(g2_s)
-            .view(torch.float8_e4m3fn)
-            .reshape(num_experts, w2.shape[1], -1),
+            g2_s.view(torch.float8_e4m3fn).reshape(num_experts, w2.shape[1], -1),
             requires_grad=False,
         )
 

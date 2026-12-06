@@ -535,7 +535,12 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
             This is needed for ModelOpt FP8 checkpoints which store weights in
             [Up, Gate] order, while regular FP8 checkpoints store them in [Gate, Up].
     """
-    from flashinfer import shuffle_matrix_a
+    from flashinfer.fused_moe.core import (
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
+    )
+
+    from sglang.srt.layers.quantization.utils import gather_expert_rows
 
     is_gated = _is_gated(layer)
 
@@ -557,38 +562,26 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     w13_weight, w2_weight, _ = _align_fp8_moe_weights(
         w13_weight, w2_weight, is_gated, min_alignment
     )
-    num_experts, gate_up_dim, hidden = w13_weight.shape
 
+    # The gated-act row reorder and the transposed-MMA shuffle compose into one
+    # row permutation shared by every expert.
     epilogue_tile_m = 128
-
-    if is_gated:
-        from flashinfer import reorder_rows_for_gated_act_gemm
-
-        w13_interleaved_list = [
-            reorder_rows_for_gated_act_gemm(w13_weight[i]) for i in range(num_experts)
-        ]
-        w13_processed: torch.Tensor = torch.stack(w13_interleaved_list).reshape(
-            num_experts, gate_up_dim, hidden
-        )
-    else:
-        w13_processed = w13_weight
-
-    # Shuffle weights for transposed MMA output (both W13, W2)
-    w13_shuffled = [
-        shuffle_matrix_a(w13_processed[i].view(torch.uint8), epilogue_tile_m)
-        for i in range(num_experts)
-    ]
-    w2_shuffled = [
-        shuffle_matrix_a(w2_weight[i].view(torch.uint8), epilogue_tile_m)
-        for i in range(num_experts)
-    ]
+    w13_perm = _maybe_get_cached_w3_w1_permute_indices(
+        {},
+        w13_weight[0].view(torch.uint8),
+        epilogue_tile_m,
+        is_gated_act_gemm=is_gated,
+    )
+    w2_perm = get_w2_permute_indices_with_cache(
+        {}, w2_weight[0].view(torch.uint8), epilogue_tile_m
+    )
 
     layer.w13_weight = Parameter(
-        torch.stack(w13_shuffled).view(torch.float8_e4m3fn),
+        gather_expert_rows(w13_weight, w13_perm).view(torch.float8_e4m3fn),
         requires_grad=False,
     )
     layer.w2_weight = Parameter(
-        torch.stack(w2_shuffled).view(torch.float8_e4m3fn),
+        gather_expert_rows(w2_weight, w2_perm).view(torch.float8_e4m3fn),
         requires_grad=False,
     )
 

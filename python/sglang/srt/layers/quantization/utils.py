@@ -821,6 +821,52 @@ def reorder_w1w3_to_w3w1(
     )
 
 
+def gather_expert_rows(t: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """Return ``t[:, index]`` as uint8 bytes for an expert tensor ``[E, N, K]``.
+
+    Every expert shares the same row permutation, so a single gather over the
+    expert dimension replaces a per-expert loop. Rows are moved in the widest
+    word that divides a row to cut the number of indexed elements.
+    """
+    t = t.view(torch.uint8)
+    index = index.to(device=t.device, dtype=torch.long)
+    for word in (torch.int64, torch.int32, torch.int16):
+        if t.shape[-1] % word.itemsize == 0:
+            try:
+                words = t.view(word)
+            except RuntimeError:
+                break  # storage offset or stride not word aligned; gather bytes
+            return torch.index_select(words, 1, index).view(torch.uint8)
+    return torch.index_select(t, 1, index)
+
+
+# The block-scale interleave kernel forms its per-batch input offset in 32-bit
+# arithmetic, so each call must keep ``num_experts * rows * cols`` below this.
+_BLOCK_SCALE_INTERLEAVE_MAX_NUMEL = (1 << 31) - 1
+
+
+def block_scale_interleave_experts(scales: torch.Tensor) -> torch.Tensor:
+    """Interleave linear-layout block scales ``[E, M, K]`` of every expert.
+
+    Returns the flat buffer with the swizzled scales of each expert laid out one
+    after another, the same bytes as concatenating per-expert calls.
+    """
+    from flashinfer import block_scale_interleave
+
+    assert scales.dim() == 3, f"expected [E, M, K] scales, got {scales.shape}"
+    num_experts, rows, cols = scales.shape
+    scales = scales.contiguous()
+    chunk = max(1, _BLOCK_SCALE_INTERLEAVE_MAX_NUMEL // max(1, rows * cols))
+    if chunk >= num_experts:
+        return block_scale_interleave(scales)
+    return torch.cat(
+        [
+            block_scale_interleave(scales[start : start + chunk])
+            for start in range(0, num_experts, chunk)
+        ]
+    )
+
+
 def prepare_static_weights_for_trtllm_fp4_moe(
     gemm1_weights,
     gemm2_weights,
@@ -831,7 +877,6 @@ def prepare_static_weights_for_trtllm_fp4_moe(
     num_experts,
     is_gated: bool = True,
 ):
-    from flashinfer import nvfp4_block_scale_interleave
     from flashinfer.fused_moe.core import (
         _maybe_get_cached_w3_w1_permute_indices,
         get_w2_permute_indices_with_cache,
@@ -858,91 +903,55 @@ def prepare_static_weights_for_trtllm_fp4_moe(
         torch.float8_e4m3fn
     ).reshape(num_experts, hidden_size, intermediate_size // 16)  # fp8 scaling factors
 
-    # Pre-allocate output tensors so per-expert shuffles write directly into
-    # contiguous slices instead of building lists + torch.stack().  This avoids
-    # O(num_experts) transient GPU allocations whose freed blocks fragment the
-    # CUDA address space
-    gemm1_weights_fp4_shuffled = torch.empty_like(gemm1_weights_fp4.view(torch.uint8))
-    gemm2_weights_fp4_shuffled = torch.empty_like(gemm2_weights_fp4.view(torch.uint8))
-
-    # Pre-allocate scale output tensors and a reusable scratch buffer for
-    # the permuted input to nvfp4_block_scale_interleave.
-    # nvfp4_block_scale_interleave flattens its input to 1-D, so the
-    # per-expert output size equals the per-expert input numel.
-    def _alloc_scale_buffers(scales):
-        per_expert_shape = scales[0].view(torch.uint8).shape
-        per_expert_numel = scales[0].numel()
-        output = scales.new_empty((num_experts, per_expert_numel), dtype=torch.uint8)
-        scratch = torch.empty(per_expert_shape, dtype=torch.uint8, device=scales.device)
-        return output, scratch
-
-    gemm1_scales_fp4_shuffled, g1s_scratch = _alloc_scale_buffers(
-        gemm1_scales_linear_fp4
+    # Every expert shares one shape, so each permutation is computed once and
+    # applied to all experts in a single gather.
+    gemm1_weight_indices = _maybe_get_cached_w3_w1_permute_indices(
+        _cache_permute_indices,
+        gemm1_weights_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+        is_gated_act_gemm=is_gated,
     )
-    gemm2_scales_fp4_shuffled, g2s_scratch = _alloc_scale_buffers(
-        gemm2_scales_linear_fp4
+    gemm1_scale_indices = _maybe_get_cached_w3_w1_permute_indices(
+        _cache_permute_indices,
+        gemm1_scales_linear_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+        num_elts_per_sf=16,
+        is_gated_act_gemm=is_gated,
+    )
+    gemm2_weight_indices = get_w2_permute_indices_with_cache(
+        _cache_permute_indices,
+        gemm2_weights_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+    )
+    gemm2_scale_indices = get_w2_permute_indices_with_cache(
+        _cache_permute_indices,
+        gemm2_scales_linear_fp4[0].view(torch.uint8),
+        epilogue_tile_m,
+        num_elts_per_sf=16,
     )
 
-    for i in range(num_experts):
-        permute_indices = _maybe_get_cached_w3_w1_permute_indices(
-            _cache_permute_indices,
-            gemm1_weights_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-            is_gated_act_gemm=is_gated,
+    gemm1_scales_fp4_shuffled = (
+        block_scale_interleave_experts(
+            gather_expert_rows(gemm1_scales_linear_fp4, gemm1_scale_indices)
         )
-        gemm1_weights_fp4_shuffled[i] = gemm1_weights_fp4[i].view(torch.uint8)[
-            permute_indices.to(gemm1_weights_fp4.device)
-        ]
-
-        permute_sf_indices = _maybe_get_cached_w3_w1_permute_indices(
-            _cache_permute_indices,
-            gemm1_scales_linear_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-            num_elts_per_sf=16,
-            is_gated_act_gemm=is_gated,
+        .view(torch.float8_e4m3fn)
+        .reshape(num_experts, gemm1_rows, hidden_size // 16)
+    )
+    gemm2_scales_fp4_shuffled = (
+        block_scale_interleave_experts(
+            gather_expert_rows(gemm2_scales_linear_fp4, gemm2_scale_indices)
         )
-        # Reuse scratch buffer for the permuted scale input
-        torch.index_select(
-            gemm1_scales_linear_fp4[i].view(torch.uint8),
-            0,
-            permute_sf_indices.to(gemm1_scales_linear_fp4.device),
-            out=g1s_scratch,
-        )
-        gemm1_scales_fp4_shuffled[i] = nvfp4_block_scale_interleave(g1s_scratch)
-
-        permute_indices = get_w2_permute_indices_with_cache(
-            _cache_permute_indices,
-            gemm2_weights_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-        )
-        gemm2_weights_fp4_shuffled[i] = gemm2_weights_fp4[i].view(torch.uint8)[
-            permute_indices.to(gemm2_weights_fp4.device)
-        ]
-
-        permute_sf_indices = get_w2_permute_indices_with_cache(
-            _cache_permute_indices,
-            gemm2_scales_linear_fp4[i].view(torch.uint8),
-            epilogue_tile_m,
-            num_elts_per_sf=16,
-        )
-        torch.index_select(
-            gemm2_scales_linear_fp4[i].view(torch.uint8),
-            0,
-            permute_sf_indices.to(gemm2_scales_linear_fp4.device),
-            out=g2s_scratch,
-        )
-        gemm2_scales_fp4_shuffled[i] = nvfp4_block_scale_interleave(g2s_scratch)
-
-    del g1s_scratch, g2s_scratch
-
-    # Weight outputs stay as uint8 (FP4 packed) — the TRTLLM kernel expects this.
-    gemm1_scales_fp4_shuffled = gemm1_scales_fp4_shuffled.view(
-        torch.float8_e4m3fn
-    ).reshape(num_experts, gemm1_rows, hidden_size // 16)
-
-    gemm2_scales_fp4_shuffled = gemm2_scales_fp4_shuffled.view(
-        torch.float8_e4m3fn
-    ).reshape(num_experts, hidden_size, intermediate_size // 16)
+        .view(torch.float8_e4m3fn)
+        .reshape(num_experts, hidden_size, intermediate_size // 16)
+    )
+    # Weight outputs stay as uint8 (FP4 packed); the TRTLLM kernel expects this.
+    # Gathered after the scales so the scale temporaries are already freed.
+    gemm1_weights_fp4_shuffled = gather_expert_rows(
+        gemm1_weights_fp4, gemm1_weight_indices
+    )
+    gemm2_weights_fp4_shuffled = gather_expert_rows(
+        gemm2_weights_fp4, gemm2_weight_indices
+    )
     return (
         gemm1_weights_fp4_shuffled,
         gemm1_scales_fp4_shuffled,
