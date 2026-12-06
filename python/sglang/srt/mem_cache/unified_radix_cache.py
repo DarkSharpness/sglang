@@ -5292,6 +5292,18 @@ class UnifiedRadixCache(BasePrefixCache):
             return None
         return self.components[windows[0]].sliding_window_size
 
+    def _max_window(self) -> int:
+        return max(
+            (
+                self.components[slot].sliding_window_size or 0
+                for slot in self.window_slots()
+            ),
+            default=0,
+        )
+
+    def decoder_replay_window(self) -> int:
+        return self._max_window() if self.decoder_swa_bounded_replay else 0
+
     def window_reprefill_tail_tokens(self, req=None) -> int:
         """Tokens at the end of a matched prefix to re-prefill because a window's
         rows cannot be reused as is: the longest such window's, since one key
@@ -5307,13 +5319,7 @@ class UnifiedRadixCache(BasePrefixCache):
             is_unified_kv_triton,
         )
 
-        window = max(
-            (
-                self.components[slot].sliding_window_size or 0
-                for slot in self.window_slots()
-            ),
-            default=0,
-        )
+        window = self._max_window()
         if not window:
             return 0
         if self.decoder_swa_bounded_replay and not self.session.will_lend_record(req):

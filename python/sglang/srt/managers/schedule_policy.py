@@ -1139,6 +1139,12 @@ class PrefillAdder:
             or deterministic_cuts_on_grid(tree_cache)
         )
         self.prefill_tile_block_m = prefill_tile_block_m
+        # See `cap_cut_for_decoder_replay`.
+        self.decoder_replay_window = (
+            tree_cache.decoder_replay_window()
+            if get_exec().features.enable_decoder_swa_bounded_replay
+            else 0
+        )
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.logical_page_size = self.page_size
@@ -1392,6 +1398,26 @@ class PrefillAdder:
             # `grid_continuation_limit`.
             return floored
         return floored or trunc_len
+
+    def cap_cut_for_decoder_replay(
+        self, prefix_len: int, limit: int, remaining: int
+    ) -> int:
+        """Cap a chunk that cuts the prompt so at least one replay window stays.
+
+        Under decoder SWA bounded replay the late layers run over an extend's
+        last window, reading late-layer window rows from the prompt's last
+        window on. A last chunk shorter than the window would read rows the
+        previous chunk computed against its own end, so the result would
+        depend on where the prompt was cut; one window left keeps every chunk
+        split equal to an unsplit prefill. The cap lands on a page boundary.
+        A chunk that cannot leave a window and still progress is left alone.
+        """
+        window = self.decoder_replay_window
+        if not window or limit >= remaining:
+            return limit
+        end = (prefix_len + remaining - window) // self.page_size * self.page_size
+        cap = end - prefix_len
+        return min(limit, cap) if cap > 0 else limit
 
     def grid_continuation_limit(self, limit: int, remaining: int) -> int:
         """Where windows retire behind the checkpoints, a continuing request's
@@ -1837,6 +1863,9 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
+        _rem_tokens = self.cap_cut_for_decoder_replay(
+            req.prefix_len, _rem_tokens, cand_extend_input_len
+        )
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
@@ -2077,6 +2106,9 @@ class PrefillAdder:
                 return AddReqResult.OTHER
 
             # Chunked prefill
+            chunk_limit = self.cap_cut_for_decoder_replay(
+                req.prefix_len, chunk_limit, cand_extend_input_len
+            )
             trunc_len = self.floor_chunked_tokens(chunk_limit, cand_extend_input_len)
             if trunc_len <= 0:
                 return AddReqResult.OTHER
@@ -2408,19 +2440,29 @@ class PrefillAdder:
                 # Only one unfinished chunked request can be tracked; a
                 # continuation cut short by memory leaves chunk budget to spare.
                 return AddReqResult.OTHER
+            # The cut below floors a paged limit; cap that floored cut.
+            cut_limit = self.cap_cut_for_decoder_replay(
+                prefix_len,
+                (
+                    chunk_tokens_limit
+                    if self.exact_chunk_fill
+                    else chunk_tokens_limit // self.page_size * self.page_size
+                ),
+                extend_len,
+            )
             if self.exact_chunk_fill:
                 # Take the remainder verbatim so the batch hits exactly
                 # chunked_prefill_size. `chunk_fit_tokens > chunk_tokens_limit`
                 # here, so this never runs past the end of the prompt. Uses the
                 # limit rather than rem_chunk_tokens so an SWA-capped chunk stays
                 # capped.
-                extend_len = chunk_tokens_limit
+                extend_len = cut_limit
                 if truncation_align_size is not None:
                     extend_len = (
                         extend_len // truncation_align_size * truncation_align_size
                     )
             else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
+                extend_len = cut_limit // self.page_size * self.page_size
                 if truncation_align_size is not None:
                     extend_len = (
                         extend_len // truncation_align_size * truncation_align_size

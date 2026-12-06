@@ -361,6 +361,60 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(hit, has_chunked_req=True, truncation_align_size=None)
         self.assertEqual(adder.can_run_list, [continuation, hit])
 
+    def create_decoder_replay_adder(self, *, replay: bool, chunk_tokens: int):
+        override = get_context().override_server_args(
+            enable_decoder_swa_bounded_replay=replay
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        self.mock_tree_cache.decoder_replay_window.return_value = 128
+        self.mock_token_allocator.available_size.return_value = 1_000_000
+        return self.create_adder(
+            self.create_running_batch(),
+            # The DeepSeek-V4 page.
+            page_size=256,
+            rem_input_tokens=1_000_000,
+            rem_chunk_tokens=chunk_tokens,
+        )
+
+    def test_decoder_replay_cut_leaves_a_whole_window(self):
+        """Under decoder SWA bounded replay no chunk cut leaves the prompt's last
+        chunk shorter than the replay window; without replay the cut is as
+        before, and a chunk that finishes the prompt is never shortened."""
+        # (prompt, prefix, replay, chunk tokens, expected extend_len)
+        cases = [
+            # A fresh request 50 tokens past one chunk.
+            (16384 + 50, 0, False, 16384, 16384),
+            (16384 + 50, 0, True, 16384, 16128),
+            # A remainder of exactly one window is left alone.
+            (16384 + 128, 0, True, 16384, 16384),
+            # A continuation 50 tokens past its chunk.
+            (16384 + 50, 8192, False, 8192, 8192),
+            (16384 + 50, 8192, True, 8192, 7936),
+            # The last chunk runs whole.
+            (16384 + 50, 16384, True, 8192, 50),
+        ]
+        for prompt, prefix, replay, chunk, expected in cases:
+            with self.subTest(prompt=prompt, prefix=prefix, replay=replay):
+                adder = self.create_decoder_replay_adder(
+                    replay=replay, chunk_tokens=chunk
+                )
+                req = self.create_shared_req("replay")
+                req.full_untruncated_fill_ids = list(range(prompt))
+                req.prefix_len = prefix
+                if prefix:
+                    adder.add_chunked_req(req)
+                else:
+                    adder.add_one_req(
+                        req, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertEqual(req.extend_len, expected)
+                if replay and req.extend_end < prompt:
+                    self.assertGreaterEqual(prompt - req.extend_end, 128)
+
     def test_shortest_prefill_rejects_second_unfinished_chunk(self):
         adder = self.create_shortest_prefill_adder(chunk_tokens=512)
         req = self.create_shared_req("second-chunk")

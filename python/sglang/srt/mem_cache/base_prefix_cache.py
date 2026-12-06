@@ -922,6 +922,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         # Caches whose matched window rows are not reusable as is override this.
         return 0
 
+    def decoder_replay_window(self) -> int:
+        """The window the late layers of decoder SWA bounded replay run over at
+        the end of each extend; 0 without that replay."""
+        return 0
+
     def supports_mamba(self) -> bool:
         return False
 
