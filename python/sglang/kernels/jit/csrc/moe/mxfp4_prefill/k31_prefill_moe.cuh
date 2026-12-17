@@ -4,13 +4,13 @@
 // Architecture (Spec v1.2, 6-kernel deterministic chain):
 //   1. route_hist_kernel:    multi-CTA block-privatized SMEM histogram -> block_counts[num_blocks, E]
 //   2. route_plan_kernel:    1 CTA (1024 threads, 1/expert), dynamic tile_N in {64, 128, 192},
-//                            5 prefix sums, LPT TaskDesc queue [192 -> 128 -> 64], padding -1 fill
+//                            single paired uint64_t scan, expert-contiguous LPT queue, coalesced -1 pad
 //   3. route_scatter_kernel: multi-CTA deterministic scatter (warp-match, zero atomics, exact token order)
 //   4. fc1_mxfp4_mxfp8_situ: 2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
-//                            LPT + ALONG_M work queue, uniform UTCCP SFA/SFB, FP32 SiTU + exact 1/448
-//                            ue8m0_round_up, 32B-sector-complete act writes + per-TaskDesc 128x4 act_sf
+//                            8-warp gather4 B, double-buffered SF, 2-WG 16x128b.x8 zero-SHFL-pairing epilogue,
+//                            FP32 SiTU + SM103 cvt.ue8m0x2/cvt.e4m3x2, STG.128 act + STG.U16 128x4 act_sf
 //   5. fc2_mxfp4_mxfp8:      2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
-//                            2D 2-CTA TMA for A, SFA, B (act), SFB (act_sf), 32B-sector-complete BF16 stores
+//                            2D 2-CTA TMA loads + double-buffered {128, 8} TMA 2D Bulk Store for gemm2_out
 //   6. moe_finalize_fuse_shared (called from Python wrapper on gemm2_out + expanded_idx_to_permuted_idx)
 #pragma once
 
@@ -56,6 +56,13 @@ inline constexpr uint32_t kFc1MTiles = kTwoInter / kTileM;  // 24
 inline constexpr uint32_t kFc2MTiles = kHidden / kTileM;    // 14
 inline constexpr uint32_t kFc1KStages = kHidden / kTileK;   // 28
 inline constexpr uint32_t kFc2KStages = kInter / kTileK;    // 24
+static_assert(kTileK == 128 && kCtaM == 128 && kMaxTileN == 192);
+static_assert(kFc1KStages % 4 == 0, "WARP_SF loads 4 K-stages per 16B uint4");
+// Bounds guaranteeing route_plan_kernel's bit-packed uint64_t prefix scan never overflows up to kMaxTokens.
+static_assert(uint64_t(kMaxTokens) * kTopK + kNumExperts * 64ull < (1ull << 32));
+static_assert((uint64_t(kMaxTokens) * kTopK) / 96ull + kNumExperts < (1ull << 32));
+static_assert((uint64_t(kMaxTokens) * kTopK) / 64ull + kNumExperts < (1ull << 16));
+static_assert(kNumExperts < (1u << 16));
 
 inline constexpr uint32_t kNumThreads = 256;
 inline constexpr uint32_t kFc1EpiWgs = 2;
@@ -69,6 +76,8 @@ inline constexpr uint32_t kStages = 7;
 inline constexpr uint32_t kSmemBudget = 227 * 1024;
 inline constexpr uint32_t kTmemCols = 512;
 inline constexpr uint32_t kTmemSfBase = 384;  // 2 x 192 accumulator cols, then 7 x 16 = 112 SF cols (<= 512)
+static_assert(2u * kMaxTileN <= kTmemSfBase && kTmemSfBase + kStages * 16u <= kTmemCols);
+static_assert(kFc1LoadBWarps >= 1u && kFc1NumThreads == (4u + 4u * kFc1EpiWgs + kFc1LoadBWarps) * 32u);
 
 // Metadata word indices inside workspace meta[16].
 enum MetaIdx : uint32_t {
@@ -152,8 +161,8 @@ struct WorkspaceLayout {
 };
 
 // Contiguous token-aligned range [start, end) of flat top-k routes for histogram/scatter block b.
-SGL_DEVICE_HOST void hist_block_range(
-    uint32_t b, uint32_t num_blocks, uint32_t num_tokens, uint32_t& start, uint32_t& end) {
+SGL_DEVICE_HOST void
+hist_block_range(uint32_t b, uint32_t num_blocks, uint32_t num_tokens, uint32_t& start, uint32_t& end) {
   const uint32_t tok_per_block = (num_tokens + num_blocks - 1u) / num_blocks;
   const uint32_t tok_start = b * tok_per_block < num_tokens ? b * tok_per_block : num_tokens;
   const uint32_t tok_end = tok_start + tok_per_block < num_tokens ? tok_start + tok_per_block : num_tokens;
@@ -186,14 +195,18 @@ SGL_DEVICE void mbar_wait_cluster(uint64_t* bar, uint32_t parity) {
       : "memory");
 }
 
+// Cluster-scope release for shared::cta/TMEM ops without emitting MEMBAR.ALL.GPU (PTX 8.6+ SM100/SM103 idiom).
 SGL_DEVICE void mbar_arrive_cluster(uint32_t bar_cluster) {
-  asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(bar_cluster) : "memory");
+  asm volatile(
+      "fence.release.sync_restrict::shared::cta.cluster;\n\t"
+      "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];" ::"r"(bar_cluster)
+      : "memory");
 }
 
 SGL_DEVICE void mbar_arrive_expect_tx_cluster(uint32_t bar_cluster, uint32_t bytes) {
-  asm volatile(
-      "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;" ::"r"(bar_cluster), "r"(bytes)
-      : "memory");
+  asm volatile("mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;" ::"r"(bar_cluster),
+               "r"(bytes)
+               : "memory");
 }
 
 SGL_DEVICE void bar_cluster_sync_relaxed() {
@@ -211,16 +224,14 @@ SGL_DEVICE void st_async_16b_cluster(uint32_t dst_cluster, const V& value, uint3
   static_assert(sizeof(V) == 16);
   ulonglong2 packed;
   __builtin_memcpy(&packed, &value, sizeof(packed));
-  asm volatile(
-      "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b64 [%0], {%1, %2}, [%3];" ::"r"(dst_cluster),
-      "l"(packed.x),
-      "l"(packed.y),
-      "r"(bar_cluster)
-      : "memory");
+  asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b64 [%0], {%1, %2}, [%3];" ::"r"(dst_cluster),
+               "l"(packed.x),
+               "l"(packed.y),
+               "r"(bar_cluster)
+               : "memory");
 }
 
-SGL_DEVICE void
-tma_load_2d_2cta(uint32_t dst, const CUtensorMap* tmap, int32_t x, int32_t y, uint32_t bar_cluster) {
+SGL_DEVICE void tma_load_2d_2cta(uint32_t dst, const CUtensorMap* tmap, int32_t x, int32_t y, uint32_t bar_cluster) {
   asm volatile(
       "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.tile.mbarrier::complete_tx::bytes "
       "[%0], [%1, {%2, %3}], [%4];" ::"r"(dst),
@@ -282,25 +293,24 @@ SGL_DEVICE void ld_16x128b_x8(uint32_t taddr, float (&r)[16]) {
       : "r"(taddr));
 }
 
-SGL_DEVICE uint32_t redux_max_u32(uint32_t val) {
-  uint32_t res;
-  asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(res) : "r"(val));
-  return res;
-}
-
 SGL_DEVICE uint16_t cvt_ue8m0x2_rp_satfinite(float hi, float lo) {
   uint16_t res;
   asm("cvt.rp.satfinite.ue8m0x2.f32 %0, %1, %2;" : "=h"(res) : "f"(hi), "f"(lo));
   return res;
 }
 
+SGL_DEVICE uint16_t cvt_e4m3x2_rn_satfinite(float hi, float lo) {
+  uint16_t res;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(res) : "f"(hi), "f"(lo));
+  return res;
+}
+
 SGL_DEVICE void tma_store_2d(const CUtensorMap* tmap, int32_t x, int32_t y, uint32_t src_smem) {
-  asm volatile(
-      "cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%0, {%1, %2}], [%3];" ::"l"(tmap),
-      "r"(x),
-      "r"(y),
-      "r"(src_smem)
-      : "memory");
+  asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%0, {%1, %2}], [%3];" ::"l"(tmap),
+               "r"(x),
+               "r"(y),
+               "r"(src_smem)
+               : "memory");
 }
 
 SGL_DEVICE void tma_store_commit() {
@@ -316,20 +326,7 @@ SGL_DEVICE void tma_store_wait_all() {
   asm volatile("cp.async.bulk.wait_group 0;" ::: "memory");
 }
 
-SGL_DEVICE uint16_t cvt_e4m3x2_rn_satfinite(float hi, float lo) {
-  uint16_t res;
-  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(res) : "f"(hi), "f"(lo));
-  return res;
-}
-
 }  // namespace ptx
-
-// Exact UE8M0 round-up scale for a 32-element block: 2^ceil(log2(amax / 448)).
-SGL_DEVICE uint32_t ue8m0_round_up(float amax) {
-  const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-  const uint32_t e = ((bits >> 23) & 0xFFu) + ((bits & 0x7FFFFFu) != 0u);
-  return min(e, 254u);
-}
 
 // Kimi K3.1 SiTU: (4 * tanh(g / 4) * sigmoid(g)) * (25 * tanh(u / 25)), sigmoid(g) = 0.5 * (1 + tanh(g / 2)).
 SGL_DEVICE float situ_k31(float gate, float up) {
@@ -528,8 +525,7 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
       uint32_t sfa = sf_base;
       uint32_t rem = m;
       uint32_t cur =
-          is_multi ? off_multi
-                   : (tot_multi + (n192 ? off192 : (n128 ? (tot192 + off128) : (tot192 + tot128 + off64))));
+          is_multi ? off_multi : (tot_multi + (n192 ? off192 : (n128 ? (tot192 + off128) : (tot192 + tot128 + off64))));
       for (uint32_t i = 0; i < n192; ++i) {
         const uint32_t v = min(192u, rem);
         tasks[cur++] = TaskDesc{tid, row, sfa, 192u, static_cast<uint16_t>(v)};
@@ -648,27 +644,38 @@ __global__ __launch_bounds__(kRouteHistThreads) void route_scatter_kernel(
 
 // ---- Step 4: 2-CTA Persistent FC1 (MXFP4 W13 x MXFP8 X -> SiTU -> MXFP8 act + 128x4 act_sf) --------------------
 
-enum Role {
-  WARP_TMA = 0,
-  WARP_MMA = 1,
-  WARP_SCHED = 2,
-  WARP_SF = 3,
-  WARP_EPI_START = 4,
+// Warp roles for FC1 (20 warps: MMA placed on warp 19 for SMSP issue priority; Load-B #7 takes warp 1).
+enum Fc1Role {
+  FC1_WARP_TMA = 0,
+  FC1_WARP_LOAD_B_LAST = 1,
+  FC1_WARP_SCHED = 2,
+  FC1_WARP_SF = 3,
+  FC1_WARP_EPI_START = 4,
+  FC1_WARP_LOAD_B_START = 4 + 4 * kFc1EpiWgs,  // 12
+  FC1_WARP_MMA = kFc1NumThreads / 32u - 1u,    // 19
 };
 
-// Named barriers for the 4 epilogue warps (0 is __syncthreads): 1,2 for quant block pairs, 3 for all 4 warps.
+// Warp roles for FC2 (8 warps).
+enum Fc2Role {
+  FC2_WARP_TMA = 0,
+  FC2_WARP_MMA = 1,
+  FC2_WARP_SCHED = 2,
+  FC2_WARP_EPI_START = 4,
+};
+static_assert(FC1_WARP_EPI_START % 4u == 0u && FC2_WARP_EPI_START % 4u == 0u);
+
+// Named barrier for FC2's 4 epilogue warps (FC1 uses per-WG barriers 1..6).
 enum EpiBar {
-  BAR_EPI_PAIR = 1,
   BAR_EPI_ALL = 3,
 };
 
 struct Fc1Params {
-  const uint8_t* __restrict__ x_sf;              // [T, 112] UE8M0
+  const uint8_t* __restrict__ x_sf;               // [T, 112] UE8M0
   const int32_t* __restrict__ permuted_to_token;  // [max_padded_rows], -1 for padding
-  const TaskDesc* __restrict__ tasks;            // [max_tasks]
-  uint32_t* __restrict__ meta;                   // [META_WORDS]
-  uint8_t* __restrict__ act;                     // [max_padded_rows, 3072] FP8 E4M3
-  uint8_t* __restrict__ act_sf;                  // [24, max_sf_atoms, 512] UE8M0 128x4 atoms
+  const TaskDesc* __restrict__ tasks;             // [max_tasks]
+  uint32_t* __restrict__ meta;                    // [META_WORDS]
+  uint8_t* __restrict__ act;                      // [max_padded_rows, 3072] FP8 E4M3
+  uint8_t* __restrict__ act_sf;                   // [24, max_sf_atoms, 512] UE8M0 128x4 atoms
   uint32_t max_sf_atoms;
 };
 
@@ -683,8 +690,6 @@ struct Fc1Smem {
     TaskDesc td;
     uint32_t m_tile;
     uint32_t active;
-    uint32_t pad0;
-    uint32_t pad1;
     int32_t tok[kMaxTileN];
   };
 
@@ -770,7 +775,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
   const uint32_t num_tasks = p.meta[META_NUM_TASKS];
   const uint32_t total_work = num_tasks * kFc1MTiles;
 
-  if (warp_id == WARP_TMA) {
+  if (warp_id == FC1_WARP_TMA) {
     Ring<kStages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
@@ -806,7 +811,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
         ring.advance();
       }
     }
-  } else if (warp_id == WARP_SCHED) {
+  } else if (warp_id == FC1_WARP_SCHED) {
     Ring<kInfoDepth> iring;
     uint32_t next_work = cluster_id;
     while (true) {
@@ -867,7 +872,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
       iring.advance();
       if (pkt.active == 0u) break;
     }
-  } else if (warp_id == WARP_SF) {
+  } else if (warp_id == FC1_WARP_SF) {
     // Single SF warp with coalesced uint4 (STS.128) + uint2 (STS.64) SMEM writes into 128x4 atoms.
     Ring<kStages> ring;
     Ring<kInfoDepth> iring;
@@ -935,7 +940,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
         }
       }
     }
-  } else if (warp_id == (kFc1NumThreads / 32u - 1u)) {
+  } else if (warp_id == FC1_WARP_MMA) {
     // Only CTA 0 issues 2-CTA tcgen05.cp, tcgen05.mma, and commit_multicast.
     if (cta_rank == 0u) {
       Ring<kStages> ring;
@@ -952,6 +957,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
         const auto& inf = smem.info[iring.stage];
         if (inf.active == 0u) break;
         const uint32_t tile_n = inf.td.tile_n;
+        __syncwarp();
         if (lane_id == 0u) {
           device::ptx::mbar_arrive(&smem.info_empty[iring.stage]);
         }
@@ -995,15 +1001,15 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
         acc.advance();
       }
     }
-  } else if (warp_id >= WARP_EPI_START && warp_id < (WARP_EPI_START + 4u * kFc1EpiWgs)) {
-    // 2-WG (8 epilogue warps 0..7): zero-SHFL 2x tcgen05.ld.16x128b.x8 + 4x parallel CREDUX +
+  } else if (warp_id >= FC1_WARP_EPI_START && warp_id < FC1_WARP_LOAD_B_START) {
+    // 2-WG (8 epilogue warps 0..7): zero-SHFL-pairing 2x tcgen05.ld.16x128b.x8 + 3x shfl_xor(4,8,16) amax +
     // SM103 cvt.rp.satfinite.ue8m0x2 + cvt.rn.satfinite.e4m3x2 + 64B-swizzled STS.U16 + STG.128 + STG.U16.
-    const uint32_t epi_w = warp_id - WARP_EPI_START;
+    const uint32_t epi_w = warp_id - FC1_WARP_EPI_START;
     const uint32_t wg = epi_w >> 2;    // 0 or 1
     const uint32_t q = epi_w & 3u;     // 0..3 (matches TMEM quadrant warp_id % 4)
-    const uint32_t blk = q >> 1;         // 0 or 1 (32-channel MXFP8 quant block)
-    const uint32_t tg = lane_id & 3u;    // 0..3 (token offset within 4-token quad)
-    const uint32_t cp = lane_id >> 2;    // 0..7 (adjacent channel pair ch0, ch0+1)
+    const uint32_t blk = q >> 1;       // 0 or 1 (32-channel MXFP8 quant block)
+    const uint32_t tg = lane_id & 3u;  // 0..3 (token offset within 4-token quad)
+    const uint32_t cp = lane_id >> 2;  // 0..7 (adjacent channel pair ch0, ch0+1)
     const uint32_t ch0 = 16u * q + (cp << 1);
     const uint32_t epi_tid = (q << 5) + lane_id;
     const uint32_t flush_row = epi_tid >> 2;  // 0..31 (all 32 tokens in 1 wave!)
@@ -1031,17 +1037,16 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
       const uint32_t taddr_q = tmem_base + acc.stage * kMaxTileN + ((q * 32u) << 16);
       const uint32_t valid_subs = (td.valid_n + 31u) >> 5;  // 1..6 subs of 32 tokens
       const uint32_t ch_base = (m_tile * 2u + cta_rank) * 64u;
-      bool tmem_released = false;
 
       uint32_t my_last_valid_sub = 99u;
       for (uint32_t s = wg; s < valid_subs; s += kFc1EpiWgs) {
         my_last_valid_sub = s;
       }
       if (my_last_valid_sub == 99u) {
+        __syncwarp();
         if (lane_id == 0u) {
           ptx::mbar_arrive_cluster(ptx::mapa_cta(&smem.tmem_empty[acc.stage], 0u));
         }
-        tmem_released = true;
       }
 
       for (uint32_t sub = wg; sub < valid_subs; sub += kFc1EpiWgs) {
@@ -1058,10 +1063,9 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
           if (lane_id == 0u) {
             ptx::mbar_arrive_cluster(ptx::mapa_cta(&smem.tmem_empty[acc.stage], 0u));
           }
-          tmem_released = true;
         }
 
-        // Pass 1: SiTU + 4x parallel full-mask CREDUX (zero SHFL!).
+        // Pass 1: SiTU + 8-lane warp butterfly amax reduction (4 tokens/quad via shfl_xor 4, 8, 16).
         float y0[8], y1[8], lmax[8];
 #pragma unroll
         for (uint32_t kg = 0; kg < 8u; kg += 4u) {
@@ -1110,6 +1114,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
             const uint16_t sf_pair = ptx::cvt_ue8m0x2_rp_satfinite(a1, a0);
             const uint32_t c0 = min(static_cast<uint32_t>(sf_pair & 0xFFu), 254u);
             const uint32_t c1 = min(static_cast<uint32_t>(sf_pair >> 8), 254u);
+            // Bounded by |situ_k31(g, u)| <= 4 * 25 = 100 => a0 <= 100/448 => c0 <= 125, so (254 - c0) >= 129.
             const float inv0 = __uint_as_float((254u - c0) << 23);
             const float inv1 = __uint_as_float((254u - c1) << 23);
 
@@ -1152,19 +1157,12 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
           device::ptx::bar_sync(bar_all, 128u);
         }
       }
-      if (!tmem_released) {
-        if (lane_id == 0u) {
-          ptx::mbar_arrive_cluster(ptx::mapa_cta(&smem.tmem_empty[acc.stage], 0u));
-        }
-      }
       acc.advance();
     }
   } else {
     // Dedicated Load-B warps (kFc1LoadBWarps = 8): split gather4 groups with converged inner elect.
-    // Warp 1 takes bw = 7 because MMA was placed on warp 19 for SMSP issue priority.
     constexpr uint32_t kMaxGroupsPerWarp = (24u + kFc1LoadBWarps - 1u) / kFc1LoadBWarps;
-    constexpr uint32_t kLoadBBase = WARP_EPI_START + 4u * kFc1EpiWgs;
-    const uint32_t bw = (warp_id == WARP_MMA) ? (kFc1LoadBWarps - 1u) : (warp_id - kLoadBBase);
+    const uint32_t bw = (warp_id == FC1_WARP_LOAD_B_LAST) ? (kFc1LoadBWarps - 1u) : (warp_id - FC1_WARP_LOAD_B_START);
     Ring<kStages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
@@ -1233,7 +1231,6 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
 struct Fc2Params {
   const TaskDesc* __restrict__ tasks;  // [max_tasks]
   uint32_t* __restrict__ meta;         // [META_WORDS]
-  bf16_t* __restrict__ gemm2_out;      // [max_padded_rows, 3584] BF16
   uint32_t max_sf_atoms;
 };
 
@@ -1326,7 +1323,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
   const uint32_t num_tasks = p.meta[META_NUM_TASKS];
   const uint32_t total_work = num_tasks * kFc2MTiles;
 
-  if (warp_id == WARP_TMA) {
+  if (warp_id == FC2_WARP_TMA) {
     Ring<kStages> ring;
     Ring<kInfoDepth> iring;
     while (true) {
@@ -1342,8 +1339,8 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
       const uint32_t e = inf.td.expert_id;
       const uint32_t m_tile = inf.m_tile;
       const uint32_t tile_n = inf.td.tile_n;
-      const uint32_t half_n = tile_n >> 1;          // 32, 64, or 96
-      const uint32_t num_b_boxes = half_n >> 5;     // 1, 2, or 3 boxes of {128, 32}
+      const uint32_t half_n = tile_n >> 1;       // 32, 64, or 96
+      const uint32_t num_b_boxes = half_n >> 5;  // 1, 2, or 3 boxes of {128, 32}
       const bool two_sfb = (tile_n == 192u);
       const uint32_t num_sfb_atoms = two_sfb ? 2u : 1u;
       const uint32_t m_128 = m_tile * 2u + cta_rank;
@@ -1368,7 +1365,8 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
           ptx::tma_load_2d_2cta(a_dst, &tmap_w2, x_coord, y_w, bar0);
           ptx::tma_load_2d_2cta(sfa_dst, &tmap_w2_sf, 0, y_sfa_base + static_cast<int32_t>(st), bar0);
           for (uint32_t bb = 0; bb < num_b_boxes; ++bb) {
-            ptx::tma_load_2d_2cta(b_dst + bb * (32u * kTileK), &tmap_act, x_coord, y_act_base + int32_t(bb * 32u), bar0);
+            ptx::tma_load_2d_2cta(
+                b_dst + bb * (32u * kTileK), &tmap_act, x_coord, y_act_base + int32_t(bb * 32u), bar0);
           }
           ptx::tma_load_2d_2cta(sfb_dst, &tmap_act_sf, 0, y_sfb, bar0);
           if (two_sfb) {
@@ -1379,7 +1377,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
         ring.advance();
       }
     }
-  } else if (warp_id == WARP_SCHED) {
+  } else if (warp_id == FC2_WARP_SCHED) {
     Ring<kInfoDepth> iring;
     uint32_t next_work = cluster_id;
     while (true) {
@@ -1426,7 +1424,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
       iring.advance();
       if (pkt.active == 0u) break;
     }
-  } else if (warp_id == WARP_MMA) {
+  } else if (warp_id == FC2_WARP_MMA) {
     if (cta_rank == 0u) {
       Ring<kStages> ring;
       Ring<kInfoDepth> iring;
@@ -1442,6 +1440,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
         const auto& inf = smem.info[iring.stage];
         if (inf.active == 0u) break;
         const uint32_t tile_n = inf.td.tile_n;
+        __syncwarp();
         if (lane_id == 0u) {
           device::ptx::mbar_arrive(&smem.info_empty[iring.stage]);
         }
@@ -1485,8 +1484,8 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
         acc.advance();
       }
     }
-  } else if (warp_id >= WARP_EPI_START) {
-    const uint32_t q = warp_id - WARP_EPI_START;  // 0..3
+  } else if (warp_id >= FC2_WARP_EPI_START) {
+    const uint32_t q = warp_id - FC2_WARP_EPI_START;  // 0..3
     const uint32_t local_o = 32u * q + 4u * (lane_id & 7u) + (lane_id >> 3);
 
     Ring<2> acc;
@@ -1521,6 +1520,9 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
         }
 
         // Flush 64 tokens in eight 8-token slices via double-buffered {128, 8} TMA 2D Bulk Store.
+        // Safe for non-multiple-of-8 valid_n: row_start and tile_n are multiples of 64, so tail rows stay
+        // strictly inside this task's disjoint padded range [row_start, row_start + tile_n) <= max_padded_rows.
+        static_assert(64u % 8u == 0u);
 #pragma unroll
         for (uint32_t sl = 0; sl < 8u; ++sl) {
           const uint32_t sl_base = chunk_base + (sl << 3);
@@ -1590,6 +1592,7 @@ struct K31PrefillMoe {
     TensorMatcher({T, kTopK})  // topk_ids
         .with_dtype<int32_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(topk_ids);
     TensorMatcher({-1})  // workspace
         .with_dtype<uint8_t>()
@@ -1606,7 +1609,6 @@ struct K31PrefillMoe {
     CHECK_HOST(num_tokens >= 1 && num_tokens <= static_cast<uint32_t>(max_tokens))
         << "num_tokens = " << num_tokens << " exceeds max_tokens = " << max_tokens;
     CHECK_HOST(expanded_idx.size(0) == int64_t{num_tokens} * kTopK) << "expanded_idx size mismatch";
-    CHECK_HOST(reinterpret_cast<uintptr_t>(topk_ids.data_ptr()) % 16 == 0) << "topk_ids must be 16B aligned";
 
     const auto layout = WorkspaceLayout::compute(static_cast<uint32_t>(max_tokens));
     CHECK_HOST(workspace.size(0) >= static_cast<int64_t>(layout.total_bytes)) << "workspace too small";
@@ -1623,35 +1625,32 @@ struct K31PrefillMoe {
     const uint32_t num_routes = num_tokens * kTopK;
     const uint32_t num_blocks = std::min(kMaxHistBlocks, std::max(1u, div_ceil(num_routes, 1024u)));
 
-    LaunchKernel(num_blocks, kRouteHistThreads, dev).config({.use_pdl = kUsePDL})(
-        route_hist_kernel<kUsePDL>,
-        static_cast<const int32_t*>(topk_ids.data_ptr()),
-        block_counts,
-        num_tokens,
-        num_blocks);
+    LaunchKernel(num_blocks, kRouteHistThreads, dev)
+        .config({.use_pdl = kUsePDL})(
+            route_hist_kernel<kUsePDL>,
+            static_cast<const int32_t*>(topk_ids.data_ptr()),
+            block_counts,
+            num_tokens,
+            num_blocks);
 
-    LaunchKernel(1, kRoutePlanThreads, dev).config({.use_pdl = kUsePDL})(
-        route_plan_kernel<kUsePDL>,
-        block_counts,
-        expert_row_base,
-        tasks,
-        permuted_to_token,
-        meta,
-        num_blocks);
+    LaunchKernel(1, kRoutePlanThreads, dev)
+        .config({.use_pdl = kUsePDL})(
+            route_plan_kernel<kUsePDL>, block_counts, expert_row_base, tasks, permuted_to_token, meta, num_blocks);
 
-    LaunchKernel(num_blocks, kRouteHistThreads, dev).config({.use_pdl = kUsePDL})(
-        route_scatter_kernel<kUsePDL>,
-        static_cast<const int32_t*>(topk_ids.data_ptr()),
-        block_counts,
-        expert_row_base,
-        permuted_to_token,
-        exp_out,
-        num_tokens,
-        num_blocks);
+    LaunchKernel(num_blocks, kRouteHistThreads, dev)
+        .config({.use_pdl = kUsePDL})(
+            route_scatter_kernel<kUsePDL>,
+            static_cast<const int32_t*>(topk_ids.data_ptr()),
+            block_counts,
+            expert_row_base,
+            permuted_to_token,
+            exp_out,
+            num_tokens,
+            num_blocks);
   }
 
-  static void fc1(
-      tvm::ffi::TensorView x,
+  static void
+  fc1(tvm::ffi::TensorView x,
       tvm::ffi::TensorView x_sf,
       tvm::ffi::TensorView w13,
       tvm::ffi::TensorView w13_sf,
@@ -1744,8 +1743,8 @@ struct K31PrefillMoe {
         .config({.use_pdl = kUsePDL, .cluster_dim = dim3(2, 1, 1)})(kernel, map_w13, map_w13_sf, map_x, params);
   }
 
-  static void fc2(
-      tvm::ffi::TensorView w2,
+  static void
+  fc2(tvm::ffi::TensorView w2,
       tvm::ffi::TensorView w2_sf,
       tvm::ffi::TensorView workspace,
       int64_t max_tokens,
@@ -1762,6 +1761,7 @@ struct K31PrefillMoe {
     TensorMatcher({kNumExperts, kHidden, kInter / 32})  // w2_sf
         .with_dtype<uint8_t>()
         .with_device(device)
+        .ensure_alignment(16)
         .verify(w2_sf);
     TensorMatcher({-1})  // workspace
         .with_dtype<uint8_t>()
@@ -1774,7 +1774,6 @@ struct K31PrefillMoe {
         .ensure_alignment(16)
         .verify(gemm2_out);
 
-    CHECK_HOST(reinterpret_cast<uintptr_t>(w2_sf.data_ptr()) % 16 == 0) << "w2_sf must be 16B aligned";
     CHECK_HOST(max_tokens >= 1 && max_tokens <= kMaxTokens) << "max_tokens = " << max_tokens;
     const auto layout = WorkspaceLayout::compute(static_cast<uint32_t>(max_tokens));
     CHECK_HOST(workspace.size(0) >= static_cast<int64_t>(layout.total_bytes)) << "workspace too small";
@@ -1836,7 +1835,6 @@ struct K31PrefillMoe {
     const Fc2Params params{
         .tasks = reinterpret_cast<const TaskDesc*>(ws + layout.off_tasks),
         .meta = reinterpret_cast<uint32_t*>(ws + layout.off_meta),
-        .gemm2_out = static_cast<bf16_t*>(gemm2_out.data_ptr()),
         .max_sf_atoms = layout.max_sf_atoms,
     };
 
