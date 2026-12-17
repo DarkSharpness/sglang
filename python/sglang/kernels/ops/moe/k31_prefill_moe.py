@@ -42,7 +42,7 @@ def _resolve_cuda_source() -> str:
 
 
 @cache_once
-def _jit_module(enable_pdl: bool = False) -> Module:
+def _jit_module(enable_pdl: bool = True) -> Module:
     args = make_cpp_args(enable_pdl)
     cls = f"K31PrefillMoe<{args}>"
     return load_jit(
@@ -110,13 +110,13 @@ def pack_weights(
         INTER + (shuf_w13 >> 1),
         shuf_w13 >> 1,
     )
-    w13_p = w13.index_select(1, w13_perm).contiguous()
-    s13_p = _interleave_scale_atoms_128x4(s13.index_select(1, w13_perm))
+    w13_p = w13.view(torch.uint8).index_select(1, w13_perm).contiguous()
+    s13_p = _interleave_scale_atoms_128x4(s13.view(torch.uint8).index_select(1, w13_perm))
 
     # 32-row block shuffle for W2 and S2.
     w2_perm = _block32_shuffle_indices(HIDDEN, device)
-    w2_p = w2.index_select(1, w2_perm).contiguous()
-    s2_p = _interleave_scale_atoms_128x4(s2.index_select(1, w2_perm))
+    w2_p = w2.view(torch.uint8).index_select(1, w2_perm).contiguous()
+    s2_p = _interleave_scale_atoms_128x4(s2.view(torch.uint8).index_select(1, w2_perm))
 
     return w13_p, s13_p, w2_p, s2_p
 
@@ -128,7 +128,7 @@ class K31PrefillMoeWorkspace:
         self,
         max_tokens: int,
         device: torch.device | str = "cuda",
-        enable_pdl: bool = False,
+        enable_pdl: bool = True,
     ) -> None:
         if not (1 <= max_tokens <= MAX_TOKENS):
             raise ValueError(f"max_tokens must be in [1, {MAX_TOKENS}], got {max_tokens}")
@@ -166,9 +166,13 @@ def run_packed(
     s2_p: torch.Tensor,
     workspace: Optional[K31PrefillMoeWorkspace] = None,
     out: Optional[torch.Tensor] = None,
-    enable_pdl: bool = False,
+    enable_pdl: bool = True,
 ) -> torch.Tensor:
-    """Execute routed MoE with pre-packed weights (zero per-call packing, zero host sync)."""
+    """Execute routed MoE with pre-packed weights (zero per-call packing, zero host sync).
+
+    Scale tensors ``xs``, ``s13_p``, and ``s2_p`` may be either ``torch.uint8`` or
+    ``torch.float8_e4m3fn`` (reinterpreted zero-copy via ``.view(torch.uint8)``).
+    """
     num_tokens = x.shape[0]
     if num_tokens == 0:
         if out is not None:
@@ -186,10 +190,10 @@ def run_packed(
         x.contiguous().view(torch.uint8),
         xs.contiguous().view(torch.uint8),
         ids.contiguous(),
-        w13_p.view(torch.uint8),
-        s13_p.view(torch.uint8),
-        w2_p.view(torch.uint8),
-        s2_p.view(torch.uint8),
+        w13_p.contiguous().view(torch.uint8),
+        s13_p.contiguous().view(torch.uint8),
+        w2_p.contiguous().view(torch.uint8),
+        s2_p.contiguous().view(torch.uint8),
         ws.scratch,
         ws.max_tokens,
         ws.gemm2_out,
