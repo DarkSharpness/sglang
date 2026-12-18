@@ -79,15 +79,16 @@ inline constexpr uint32_t kTmemSfBase = 384;  // 2 x 192 accumulator cols, then 
 static_assert(2u * kMaxTileN <= kTmemSfBase && kTmemSfBase + kStages * 16u <= kTmemCols);
 static_assert(kFc1LoadBWarps >= 1u && kFc1NumThreads == (4u + 4u * kFc1EpiWgs + kFc1LoadBWarps) * 32u);
 
-// Metadata word indices inside workspace meta[16].
-enum MetaIdx : uint32_t {
-  META_NUM_TASKS = 0,
-  META_TOTAL_PADDED = 1,
-  META_TOTAL_SF_ATOMS = 2,
-  META_CURSOR_FC1 = 3,
-  META_CURSOR_FC2 = 4,
-  META_WORDS = 16,
+// Routing metadata emitted by route_plan_kernel (32 B; padded to 256 B in WorkspaceLayout).
+struct alignas(16) RouteMeta {
+  uint32_t num_tasks;
+  uint32_t total_padded;
+  uint32_t total_sf_atoms;
+  uint32_t tot64;
+  unsigned long long cursor_fc1;  // packed: head[31:0] | tail[63:32]
+  unsigned long long cursor_fc2;  // packed: head[31:0] | tail[63:32]
 };
+static_assert(sizeof(RouteMeta) == 32);
 
 using tcgen05 = device::ptx::TCGen05<2>;
 
@@ -142,7 +143,7 @@ struct WorkspaceLayout {
 
     size_t cur = 0;
     l.off_meta = cur;
-    cur = align256(cur + size_t(META_WORDS) * sizeof(uint32_t));
+    cur = align256(cur + sizeof(RouteMeta));
     l.off_block_counts = cur;
     cur = align256(cur + size_t(kMaxHistBlocks) * kNumExperts * sizeof(uint32_t));
     l.off_tasks = cur;
@@ -439,7 +440,7 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
     uint32_t* __restrict__ expert_row_base,
     TaskDesc* __restrict__ tasks,
     int32_t* __restrict__ permuted_to_token,
-    uint32_t* __restrict__ meta,
+    RouteMeta* __restrict__ meta,
     uint32_t num_blocks) {
   __shared__ uint64_t s_scan0[32];
   __shared__ uint64_t s_scan1[32];
@@ -551,11 +552,12 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
   }
 
   if (tid == 0u) {
-    meta[META_NUM_TASKS] = tot_multi + tot192 + tot128 + tot64;
-    meta[META_TOTAL_PADDED] = total_padded;
-    meta[META_TOTAL_SF_ATOMS] = total_sf;
-    meta[META_CURSOR_FC1] = 0u;
-    meta[META_CURSOR_FC2] = 0u;
+    meta->num_tasks = tot_multi + tot192 + tot128 + tot64;
+    meta->total_padded = total_padded;
+    meta->total_sf_atoms = total_sf;
+    meta->tot64 = tot64;
+    meta->cursor_fc1 = 0ull;
+    meta->cursor_fc2 = 0ull;
   }
 
   // Coalesced warp-per-expert padding fill [row_base + m, row_base + padded) -> -1.
@@ -673,7 +675,7 @@ struct Fc1Params {
   const uint8_t* __restrict__ x_sf;               // [T, 112] UE8M0
   const int32_t* __restrict__ permuted_to_token;  // [max_padded_rows], -1 for padding
   const TaskDesc* __restrict__ tasks;             // [max_tasks]
-  uint32_t* __restrict__ meta;                    // [META_WORDS]
+  RouteMeta* __restrict__ meta;                   // [1]
   uint8_t* __restrict__ act;                      // [max_padded_rows, 3072] FP8 E4M3
   uint8_t* __restrict__ act_sf;                   // [24, max_sf_atoms, 512] UE8M0 128x4 atoms
   uint32_t max_sf_atoms;
@@ -772,7 +774,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
   ptx::bar_cluster_sync_relaxed();
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
-  const uint32_t num_tasks = p.meta[META_NUM_TASKS];
+  const uint32_t num_tasks = p.meta->num_tasks;
   const uint32_t total_work = num_tasks * kFc1MTiles;
 
   if (warp_id == FC1_WARP_TMA) {
@@ -813,18 +815,27 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
     }
   } else if (warp_id == FC1_WARP_SCHED) {
     Ring<kInfoDepth> iring;
-    uint32_t next_work = cluster_id;
+    // Adaptive dual-pool head/tail scheduling: cold clusters pull 64-tile tail while hot clusters pull head.
+    const uint32_t tot64 = p.meta->tot64;
+    const bool enable_dp = (num_tasks > 0u) && (tot64 * 10u >= num_tasks) && (tot64 * 10u < 9u * num_tasks);
+    const uint32_t k_cold =
+        enable_dp ? min(num_clusters, min(48u, max(20u, (11u * num_clusters * tot64) / (10u * num_tasks)))) : 0u;
+    const bool is_cold = (cluster_id >= num_clusters - k_cold);
+    const unsigned long long inc = is_cold ? (1ull << 32) : 1ull;
     while (true) {
       SchedPkt pkt{};
       if (cta_rank == 0u) {
         if (warp::elect_one_lane()) {
-          if (next_work < total_work) {
-            const uint32_t task_id = next_work / kFc1MTiles;
-            const uint32_t m_tile = next_work % kFc1MTiles;
+          const uint64_t old = atomicAdd(&p.meta->cursor_fc1, inc);
+          const uint32_t old_head = static_cast<uint32_t>(old & 0xFFFFFFFFull);
+          const uint32_t old_tail = static_cast<uint32_t>(old >> 32);
+          if (old_head + old_tail < total_work) {
+            const uint32_t work = is_cold ? (total_work - 1u - old_tail) : old_head;
+            const uint32_t task_id = work / kFc1MTiles;
+            const uint32_t m_tile = work % kFc1MTiles;
             pkt.td = p.tasks[task_id];
             pkt.m_tile = m_tile;
             pkt.active = 1u;
-            next_work = num_clusters + atomicAdd(&p.meta[META_CURSOR_FC1], 1u);
           } else {
             pkt.active = 0u;
           }
@@ -1230,7 +1241,7 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
 
 struct Fc2Params {
   const TaskDesc* __restrict__ tasks;  // [max_tasks]
-  uint32_t* __restrict__ meta;         // [META_WORDS]
+  RouteMeta* __restrict__ meta;        // [1]
   uint32_t max_sf_atoms;
 };
 
@@ -1320,7 +1331,7 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
   ptx::bar_cluster_sync_relaxed();
   tcgen05::fence_after_thread_sync();
   const uint32_t tmem_base = smem.tmem_base;
-  const uint32_t num_tasks = p.meta[META_NUM_TASKS];
+  const uint32_t num_tasks = p.meta->num_tasks;
   const uint32_t total_work = num_tasks * kFc2MTiles;
 
   if (warp_id == FC2_WARP_TMA) {
@@ -1379,18 +1390,27 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
     }
   } else if (warp_id == FC2_WARP_SCHED) {
     Ring<kInfoDepth> iring;
-    uint32_t next_work = cluster_id;
+    // Adaptive dual-pool head/tail scheduling (fc2 uses tighter cap 38 clusters for 14-m_tile tasks).
+    const uint32_t tot64 = p.meta->tot64;
+    const bool enable_dp = (num_tasks > 0u) && (tot64 * 10u >= num_tasks) && (tot64 * 10u < 9u * num_tasks);
+    const uint32_t k_cold =
+        enable_dp ? min(num_clusters, min(38u, max(24u, (5u * num_clusters * tot64) / (4u * num_tasks)))) : 0u;
+    const bool is_cold = (cluster_id >= num_clusters - k_cold);
+    const unsigned long long inc = is_cold ? (1ull << 32) : 1ull;
     while (true) {
       SchedPkt pkt{};
       if (cta_rank == 0u) {
         if (warp::elect_one_lane()) {
-          if (next_work < total_work) {
-            const uint32_t task_id = next_work / kFc2MTiles;
-            const uint32_t m_tile = next_work % kFc2MTiles;
+          const uint64_t old = atomicAdd(&p.meta->cursor_fc2, inc);
+          const uint32_t old_head = static_cast<uint32_t>(old & 0xFFFFFFFFull);
+          const uint32_t old_tail = static_cast<uint32_t>(old >> 32);
+          if (old_head + old_tail < total_work) {
+            const uint32_t work = is_cold ? (total_work - 1u - old_tail) : old_head;
+            const uint32_t task_id = work / kFc2MTiles;
+            const uint32_t m_tile = work % kFc2MTiles;
             pkt.td = p.tasks[task_id];
             pkt.m_tile = m_tile;
             pkt.active = 1u;
-            next_work = num_clusters + atomicAdd(&p.meta[META_CURSOR_FC2], 1u);
           } else {
             pkt.active = 0u;
           }
@@ -1570,92 +1590,26 @@ __global__ __launch_bounds__(kNumThreads, 1) void fc2_mxfp4_mxfp8(
 
 template <bool kUsePDL>
 struct K31PrefillMoe {
+ public:
   static int64_t workspace_bytes(int64_t max_tokens) {
     using namespace host;
     using namespace device::k31_prefill_moe;
-    CHECK_HOST(max_tokens >= 1 && max_tokens <= kMaxTokens)
-        << "k31_prefill_moe: max_tokens must be in [1, " << kMaxTokens << "], got " << max_tokens;
+    CHECK_HOST(max_tokens >= 1 && max_tokens <= kMaxTokens) << "max_tokens = " << max_tokens;
     const auto layout = WorkspaceLayout::compute(static_cast<uint32_t>(max_tokens));
     return static_cast<int64_t>(layout.total_bytes);
   }
 
-  static void route(
-      tvm::ffi::TensorView topk_ids,
-      tvm::ffi::TensorView workspace,
-      int64_t max_tokens,
-      tvm::ffi::TensorView expanded_idx) {
-    using namespace host;
-    using namespace device::k31_prefill_moe;
-    auto T = SymbolicSize{"num_tokens"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
-    TensorMatcher({T, kTopK})  // topk_ids
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .ensure_alignment(16)
-        .verify(topk_ids);
-    TensorMatcher({-1})  // workspace
-        .with_dtype<uint8_t>()
-        .with_device(device)
-        .ensure_alignment(256)
-        .verify(workspace);
-    TensorMatcher({-1})  // expanded_idx
-        .with_dtype<int32_t>()
-        .with_device(device)
-        .verify(expanded_idx);
-
-    const auto num_tokens = static_cast<uint32_t>(T.unwrap());
-    CHECK_HOST(max_tokens >= 1 && max_tokens <= kMaxTokens) << "max_tokens = " << max_tokens;
-    CHECK_HOST(num_tokens >= 1 && num_tokens <= static_cast<uint32_t>(max_tokens))
-        << "num_tokens = " << num_tokens << " exceeds max_tokens = " << max_tokens;
-    CHECK_HOST(expanded_idx.size(0) == int64_t{num_tokens} * kTopK) << "expanded_idx size mismatch";
-
-    const auto layout = WorkspaceLayout::compute(static_cast<uint32_t>(max_tokens));
-    CHECK_HOST(workspace.size(0) >= static_cast<int64_t>(layout.total_bytes)) << "workspace too small";
-
-    const DLDevice dev = device.unwrap();
-    auto* ws = static_cast<uint8_t*>(workspace.data_ptr());
-    auto* meta = reinterpret_cast<uint32_t*>(ws + layout.off_meta);
-    auto* block_counts = reinterpret_cast<uint32_t*>(ws + layout.off_block_counts);
-    auto* expert_row_base = reinterpret_cast<uint32_t*>(ws + layout.off_expert_row_base);
-    auto* tasks = reinterpret_cast<TaskDesc*>(ws + layout.off_tasks);
-    auto* permuted_to_token = reinterpret_cast<int32_t*>(ws + layout.off_permuted_to_token);
-    auto* exp_out = static_cast<int32_t*>(expanded_idx.data_ptr());
-
-    const uint32_t num_routes = num_tokens * kTopK;
-    const uint32_t num_blocks = std::min(kMaxHistBlocks, std::max(1u, div_ceil(num_routes, 1024u)));
-
-    LaunchKernel(num_blocks, kRouteHistThreads, dev)
-        .config({.use_pdl = kUsePDL})(
-            route_hist_kernel<kUsePDL>,
-            static_cast<const int32_t*>(topk_ids.data_ptr()),
-            block_counts,
-            num_tokens,
-            num_blocks);
-
-    LaunchKernel(1, kRoutePlanThreads, dev)
-        .config({.use_pdl = kUsePDL})(
-            route_plan_kernel<kUsePDL>, block_counts, expert_row_base, tasks, permuted_to_token, meta, num_blocks);
-
-    LaunchKernel(num_blocks, kRouteHistThreads, dev)
-        .config({.use_pdl = kUsePDL})(
-            route_scatter_kernel<kUsePDL>,
-            static_cast<const int32_t*>(topk_ids.data_ptr()),
-            block_counts,
-            expert_row_base,
-            permuted_to_token,
-            exp_out,
-            num_tokens,
-            num_blocks);
-  }
-
-  static void
-  fc1(tvm::ffi::TensorView x,
+  static void run_gemms(
+      tvm::ffi::TensorView x,
       tvm::ffi::TensorView x_sf,
+      tvm::ffi::TensorView topk_ids,
       tvm::ffi::TensorView w13,
       tvm::ffi::TensorView w13_sf,
+      tvm::ffi::TensorView w2,
+      tvm::ffi::TensorView w2_sf,
       tvm::ffi::TensorView workspace,
-      int64_t max_tokens) {
+      tvm::ffi::TensorView gemm2_out,
+      tvm::ffi::TensorView expanded_idx) {
     using namespace host;
     using namespace device::k31_prefill_moe;
     auto T = SymbolicSize{"num_tokens"};
@@ -1671,6 +1625,11 @@ struct K31PrefillMoe {
         .with_device(device)
         .ensure_alignment(16)
         .verify(x_sf);
+    TensorMatcher({T, kTopK})  // topk_ids
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(topk_ids);
     TensorMatcher({kNumExperts, kTwoInter, kHidden / 2})  // w13
         .with_dtype<uint8_t>()
         .with_device(device)
@@ -1681,78 +1640,6 @@ struct K31PrefillMoe {
         .with_device(device)
         .ensure_alignment(16)
         .verify(w13_sf);
-    TensorMatcher({-1})  // workspace
-        .with_dtype<uint8_t>()
-        .with_device(device)
-        .ensure_alignment(256)
-        .verify(workspace);
-
-    const auto num_tokens = static_cast<uint32_t>(T.unwrap());
-    CHECK_HOST(max_tokens >= 1 && max_tokens <= kMaxTokens) << "max_tokens = " << max_tokens;
-    CHECK_HOST(num_tokens >= 1 && num_tokens <= static_cast<uint32_t>(max_tokens)) << "num_tokens = " << num_tokens;
-    const auto layout = WorkspaceLayout::compute(static_cast<uint32_t>(max_tokens));
-    CHECK_HOST(workspace.size(0) >= static_cast<int64_t>(layout.total_bytes)) << "workspace too small";
-
-    const DLDevice dev = device.unwrap();
-    auto* ws = static_cast<uint8_t*>(workspace.data_ptr());
-
-    constexpr uint32_t kSmem = sizeof(Fc1Smem) + 1024u;
-    static_assert(kSmem <= kSmemBudget);
-    constexpr auto kernel = fc1_mxfp4_mxfp8_situ<kUsePDL>;
-    runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
-
-    const uint32_t num_sm = runtime::get_sm_count(dev.device_id);
-    const uint32_t num_clusters = num_sm / 2u;
-    CHECK_HOST(num_clusters >= 1u) << "2-CTA cluster requires at least 2 SMs";
-    const uint32_t grid = num_clusters * 2u;
-
-    const uint64_t total_w13_sf_atoms = uint64_t(kNumExperts) * (kTwoInter / kCtaM) * kFc1KStages;
-    const auto map_w13 = tma::make_map(
-        w13.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
-        {kHidden, uint64_t(kNumExperts) * kTwoInter},
-        {kHidden / 2},
-        {kTileK, kCtaM},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-    const auto map_w13_sf = tma::make_map(
-        w13_sf.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_UINT32,
-        {kAtomBytes / 4, total_w13_sf_atoms},
-        {kAtomBytes},
-        {kAtomBytes / 4, 1},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE});
-    const auto map_x = tma::make_map(
-        x.data_ptr(),
-        CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        {kHidden, num_tokens},
-        {kHidden},
-        {kTileK, 1},
-        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
-
-    const Fc1Params params{
-        .x_sf = static_cast<const uint8_t*>(x_sf.data_ptr()),
-        .permuted_to_token = reinterpret_cast<const int32_t*>(ws + layout.off_permuted_to_token),
-        .tasks = reinterpret_cast<const TaskDesc*>(ws + layout.off_tasks),
-        .meta = reinterpret_cast<uint32_t*>(ws + layout.off_meta),
-        .act = ws + layout.off_act,
-        .act_sf = ws + layout.off_act_sf,
-        .max_sf_atoms = layout.max_sf_atoms,
-    };
-
-    LaunchKernel(grid, kFc1NumThreads, dev, kSmem)
-        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(2, 1, 1)})(kernel, map_w13, map_w13_sf, map_x, params);
-  }
-
-  static void
-  fc2(tvm::ffi::TensorView w2,
-      tvm::ffi::TensorView w2_sf,
-      tvm::ffi::TensorView workspace,
-      int64_t max_tokens,
-      tvm::ffi::TensorView gemm2_out) {
-    using namespace host;
-    using namespace device::k31_prefill_moe;
-    auto device = SymbolicDevice{};
-    device.set_options<kDLCUDA>();
     TensorMatcher({kNumExperts, kHidden, kInter / 2})  // w2
         .with_dtype<uint8_t>()
         .with_device(device)
@@ -1773,92 +1660,181 @@ struct K31PrefillMoe {
         .with_device(device)
         .ensure_alignment(16)
         .verify(gemm2_out);
+    TensorMatcher({-1})  // expanded_idx
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(expanded_idx);
 
-    CHECK_HOST(max_tokens >= 1 && max_tokens <= kMaxTokens) << "max_tokens = " << max_tokens;
-    const auto layout = WorkspaceLayout::compute(static_cast<uint32_t>(max_tokens));
-    CHECK_HOST(workspace.size(0) >= static_cast<int64_t>(layout.total_bytes)) << "workspace too small";
-    CHECK_HOST(gemm2_out.size(0) >= static_cast<int64_t>(layout.max_padded_rows)) << "gemm2_out too small";
+    CHECK_HOST(T.unwrap() >= 1 && T.unwrap() <= kMaxTokens) << "num_tokens = " << T.unwrap();
+    const auto num_tokens = static_cast<uint32_t>(T.unwrap());
+    const auto layout = WorkspaceLayout::compute(num_tokens);
+    CHECK_HOST(workspace.size(0) >= static_cast<int64_t>(layout.total_bytes))
+        << "workspace holds " << workspace.size(0) << " bytes";
+    CHECK_HOST(gemm2_out.size(0) >= static_cast<int64_t>(layout.max_padded_rows))
+        << "gemm2_out holds " << gemm2_out.size(0) << " rows";
+    CHECK_HOST(expanded_idx.size(0) == int64_t{num_tokens} * kTopK) << "expanded_idx holds " << expanded_idx.size(0);
 
-    const DLDevice dev = device.unwrap();
-    auto* ws = static_cast<uint8_t*>(workspace.data_ptr());
-    const uint8_t* act = ws + layout.off_act;
-    const uint8_t* act_sf = ws + layout.off_act_sf;
+    const auto dev = device.unwrap();
+    const auto num_sm = runtime::get_sm_count(dev.device_id);
+    const auto num_clusters = num_sm / 2u;
+    CHECK_HOST(num_clusters >= 1u) << "2-CTA cluster requires at least 2 SMs";
+    const auto grid = num_clusters * 2u;
+
+    const Context ctx{
+        .dev = dev,
+        .grid = grid,
+        .num_tokens = num_tokens,
+        .layout = layout,
+        .ws = static_cast<uint8_t*>(workspace.data_ptr()),
+    };
+    route(ctx, static_cast<const int32_t*>(topk_ids.data_ptr()), static_cast<int32_t*>(expanded_idx.data_ptr()));
+    fc1(ctx, x.data_ptr(), static_cast<const uint8_t*>(x_sf.data_ptr()), w13.data_ptr(), w13_sf.data_ptr());
+    fc2(ctx, w2.data_ptr(), w2_sf.data_ptr(), gemm2_out.data_ptr());
+  }
+
+ private:
+  struct Context {
+    DLDevice dev;
+    uint32_t grid;
+    uint32_t num_tokens;
+    device::k31_prefill_moe::WorkspaceLayout layout;
+    uint8_t* ws;
+  };
+
+  static void route(const Context& ctx, const int32_t* topk_ids, int32_t* expanded_idx) {
+    using namespace host;
+    using namespace device::k31_prefill_moe;
+
+    const auto meta = reinterpret_cast<RouteMeta*>(ctx.ws + ctx.layout.off_meta);
+    const auto block_counts = reinterpret_cast<uint32_t*>(ctx.ws + ctx.layout.off_block_counts);
+    const auto expert_row_base = reinterpret_cast<uint32_t*>(ctx.ws + ctx.layout.off_expert_row_base);
+    const auto tasks = reinterpret_cast<TaskDesc*>(ctx.ws + ctx.layout.off_tasks);
+    const auto permuted_to_token = reinterpret_cast<int32_t*>(ctx.ws + ctx.layout.off_permuted_to_token);
+
+    const auto num_blocks = std::min(kMaxHistBlocks, std::max(1u, div_ceil(ctx.num_tokens * kTopK, 1024u)));
+
+    LaunchKernel(num_blocks, kRouteHistThreads, ctx.dev)
+        .enable_pdl(kUsePDL)
+        .launch(route_hist_kernel<kUsePDL>, topk_ids, block_counts, ctx.num_tokens, num_blocks);
+    LaunchKernel(1, kRoutePlanThreads, ctx.dev)
+        .enable_pdl(kUsePDL)
+        .launch(route_plan_kernel<kUsePDL>, block_counts, expert_row_base, tasks, permuted_to_token, meta, num_blocks);
+    LaunchKernel(num_blocks, kRouteHistThreads, ctx.dev)
+        .enable_pdl(kUsePDL)
+        .launch(
+            route_scatter_kernel<kUsePDL>,
+            topk_ids,
+            block_counts,
+            expert_row_base,
+            permuted_to_token,
+            expanded_idx,
+            ctx.num_tokens,
+            num_blocks);
+  }
+
+  static void fc1(const Context& ctx, const void* x, const uint8_t* x_sf, const void* w13, const void* w13_sf) {
+    using namespace host;
+    using namespace device::k31_prefill_moe;
+
+    constexpr uint32_t kSmem = sizeof(Fc1Smem) + 1024u;
+    static_assert(kSmem <= kSmemBudget);
+    constexpr auto kernel = fc1_mxfp4_mxfp8_situ<kUsePDL>;
+    runtime::set_max_dynamic_smem_per_device<kernel>(ctx.dev, kSmem);
+
+    constexpr uint64_t kW13SfAtoms = uint64_t(kNumExperts) * (kTwoInter / kCtaM) * kFc1KStages;
+    const auto map_w13 = tma::make_map(
+        w13,
+        CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
+        {kHidden, uint64_t(kNumExperts) * kTwoInter},
+        {kHidden / 2},
+        {kTileK, kCtaM},
+        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+    const auto map_w13_sf = tma::make_map(
+        w13_sf,
+        CU_TENSOR_MAP_DATA_TYPE_UINT32,
+        {kAtomBytes / 4, kW13SfAtoms},
+        {kAtomBytes},
+        {kAtomBytes / 4, 1},
+        {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE});
+    const auto map_x = tma::make_map(
+        x,
+        CU_TENSOR_MAP_DATA_TYPE_UINT8,
+        {kHidden, ctx.num_tokens},
+        {kHidden},
+        {kTileK, 1},
+        {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
+
+    const Fc1Params params{
+        .x_sf = x_sf,
+        .permuted_to_token = reinterpret_cast<const int32_t*>(ctx.ws + ctx.layout.off_permuted_to_token),
+        .tasks = reinterpret_cast<const TaskDesc*>(ctx.ws + ctx.layout.off_tasks),
+        .meta = reinterpret_cast<RouteMeta*>(ctx.ws + ctx.layout.off_meta),
+        .act = ctx.ws + ctx.layout.off_act,
+        .act_sf = ctx.ws + ctx.layout.off_act_sf,
+        .max_sf_atoms = ctx.layout.max_sf_atoms,
+    };
+
+    LaunchKernel(ctx.grid, kFc1NumThreads, ctx.dev, kSmem)
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(2, 1, 1)})
+        .launch(kernel, map_w13, map_w13_sf, map_x, params);
+  }
+
+  static void fc2(const Context& ctx, const void* w2, const void* w2_sf, void* gemm2_out) {
+    using namespace host;
+    using namespace device::k31_prefill_moe;
 
     constexpr uint32_t kSmem = sizeof(Fc2Smem) + 1024u;
     static_assert(kSmem <= kSmemBudget);
     constexpr auto kernel = fc2_mxfp4_mxfp8<kUsePDL>;
-    runtime::set_max_dynamic_smem_per_device<kernel>(dev, kSmem);
+    runtime::set_max_dynamic_smem_per_device<kernel>(ctx.dev, kSmem);
 
-    const uint32_t num_sm = runtime::get_sm_count(dev.device_id);
-    const uint32_t num_clusters = num_sm / 2u;
-    CHECK_HOST(num_clusters >= 1u) << "2-CTA cluster requires at least 2 SMs";
-    const uint32_t grid = num_clusters * 2u;
-
-    const uint64_t total_w2_sf_atoms = uint64_t(kNumExperts) * (kHidden / kCtaM) * kFc2KStages;
-    const uint64_t total_act_sf_atoms = uint64_t(kFc2KStages) * layout.max_sf_atoms;
+    constexpr uint64_t kW2SfAtoms = uint64_t(kNumExperts) * (kHidden / kCtaM) * kFc2KStages;
+    const auto act_sf_atoms = uint64_t(kFc2KStages) * ctx.layout.max_sf_atoms;
     const auto map_w2 = tma::make_map(
-        w2.data_ptr(),
+        w2,
         CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B,
         {kInter, uint64_t(kNumExperts) * kHidden},
         {kInter / 2},
         {kTileK, kCtaM},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
     const auto map_w2_sf = tma::make_map(
-        w2_sf.data_ptr(),
+        w2_sf,
         CU_TENSOR_MAP_DATA_TYPE_UINT32,
-        {kAtomBytes / 4, total_w2_sf_atoms},
+        {kAtomBytes / 4, kW2SfAtoms},
         {kAtomBytes},
         {kAtomBytes / 4, 1},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE});
     const auto map_act = tma::make_map(
-        act,
+        ctx.ws + ctx.layout.off_act,
         CU_TENSOR_MAP_DATA_TYPE_UINT8,
-        {kInter, layout.max_padded_rows},
+        {kInter, ctx.layout.max_padded_rows},
         {kInter},
         {kTileK, 32},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_128B});
     const auto map_act_sf = tma::make_map(
-        act_sf,
+        ctx.ws + ctx.layout.off_act_sf,
         CU_TENSOR_MAP_DATA_TYPE_UINT32,
-        {kAtomBytes / 4, total_act_sf_atoms},
+        {kAtomBytes / 4, act_sf_atoms},
         {kAtomBytes},
         {kAtomBytes / 4, 1},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE});
     const auto map_gemm2_out = tma::make_map(
-        gemm2_out.data_ptr(),
+        gemm2_out,
         CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-        {kHidden, layout.max_padded_rows},
+        {kHidden, ctx.layout.max_padded_rows},
         {kHidden * sizeof(bf16_t)},
         {kCtaM, 8},
         {.swizzle = CU_TENSOR_MAP_SWIZZLE_NONE});
 
     const Fc2Params params{
-        .tasks = reinterpret_cast<const TaskDesc*>(ws + layout.off_tasks),
-        .meta = reinterpret_cast<uint32_t*>(ws + layout.off_meta),
-        .max_sf_atoms = layout.max_sf_atoms,
+        .tasks = reinterpret_cast<const TaskDesc*>(ctx.ws + ctx.layout.off_tasks),
+        .meta = reinterpret_cast<RouteMeta*>(ctx.ws + ctx.layout.off_meta),
+        .max_sf_atoms = ctx.layout.max_sf_atoms,
     };
 
-    LaunchKernel(grid, kNumThreads, dev, kSmem)
-        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(2, 1, 1)})(
-            kernel, map_w2, map_w2_sf, map_act, map_act_sf, map_gemm2_out, params);
-  }
-
-  // Convenience single-call launcher (route + fc1 + fc2) for minimal Python/FFI overhead.
-  static void run_gemms(
-      tvm::ffi::TensorView x,
-      tvm::ffi::TensorView x_sf,
-      tvm::ffi::TensorView topk_ids,
-      tvm::ffi::TensorView w13,
-      tvm::ffi::TensorView w13_sf,
-      tvm::ffi::TensorView w2,
-      tvm::ffi::TensorView w2_sf,
-      tvm::ffi::TensorView workspace,
-      int64_t max_tokens,
-      tvm::ffi::TensorView gemm2_out,
-      tvm::ffi::TensorView expanded_idx) {
-    route(topk_ids, workspace, max_tokens, expanded_idx);
-    fc1(x, x_sf, w13, w13_sf, workspace, max_tokens);
-    fc2(w2, w2_sf, workspace, max_tokens, gemm2_out);
+    LaunchKernel(ctx.grid, kNumThreads, ctx.dev, kSmem)
+        .config({.use_pdl = kUsePDL, .cluster_dim = dim3(2, 1, 1)})
+        .launch(kernel, map_w2, map_w2_sf, map_act, map_act_sf, map_gemm2_out, params);
   }
 };
 
