@@ -1,17 +1,19 @@
 // Kimi K3.1 single-GPU (TP=1, EP=1) prefill routed MoE kernel for SM103 (GB300).
 // MXFP4 weights (W13, W2) x MXFP8 activations with fused SiTU activation and MXFP8 requantization.
 //
-// Architecture (Spec v1.2, 6-kernel deterministic chain):
-//   1. route_hist_kernel:    multi-CTA block-privatized SMEM histogram -> block_counts[num_blocks, E]
-//   2. route_plan_kernel:    1 CTA (1024 threads, 1/expert), dynamic tile_N in {64, 128, 192},
-//                            single paired uint64_t scan, expert-contiguous LPT queue, coalesced -1 pad
-//   3. route_scatter_kernel: multi-CTA deterministic scatter (warp-match, zero atomics, exact token order)
-//   4. fc1_mxfp4_mxfp8_situ: 2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
-//                            8-warp gather4 B, double-buffered SF, 2-WG 16x128b.x8 zero-SHFL-pairing epilogue,
-//                            FP32 SiTU + SM103 cvt.ue8m0x2/cvt.e4m3x2, STG.128 act + STG.U16 128x4 act_sf
-//   5. fc2_mxfp4_mxfp8:      2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
+// Architecture (7-kernel PDL chain, bitwise-deterministic output):
+//   1. route_init_kernel:    multi-CTA STG.128 init of expert_counts[E] = 0 and permuted_to_token = -1
+//   2. route_hist_kernel:    multi-CTA LDG.128 SMEM histogram -> L2 atomicAdd into expert_counts[E]
+//   3. route_plan_kernel:    1 CTA (1024 threads, 1/expert), dynamic tile_N in {64, 128, 192},
+//                            single paired uint64_t scan, expert-contiguous LPT queue, expert_cursor[E]
+//   4. route_scatter_kernel: multi-CTA block-aggregated L2-atomic scatter (1 L2 atomicAdd/non-zero expert/CTA
+//                            + scalar SMEM scatter, Phase 1 overlaps route_plan via late PDLWaitPrimary)
+//   5. fc1_mxfp4_mxfp8_situ: 2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
+//                            8-warp gather4 B, double-buffered SF (or M-chunk C=6 + SMEM s_xsf for T > 8192),
+//                            2-WG 16x128b.x8 epilogue, FP32 SiTU + SM103 cvt, STG.128 act + STG.U16 act_sf
+//   6. fc2_mxfp4_mxfp8:      2-CTA TCGen05<2> persistent (M=256, dynamic N in {64, 128, 192}, K=128),
 //                            2D 2-CTA TMA loads + double-buffered {128, 8} TMA 2D Bulk Store for gemm2_out
-//   6. moe_finalize_fuse_shared (called from Python wrapper on gemm2_out + expanded_idx_to_permuted_idx)
+//   7. moe_finalize_fuse_shared (called from Python wrapper on gemm2_out + expanded_idx_to_permuted_idx)
 #pragma once
 
 #include <sgl_kernel/tensor.h>
@@ -68,9 +70,10 @@ inline constexpr uint32_t kNumThreads = 256;
 inline constexpr uint32_t kFc1EpiWgs = 2;
 inline constexpr uint32_t kFc1LoadBWarps = 8;
 inline constexpr uint32_t kFc1NumThreads = (4u + 4u * kFc1EpiWgs + kFc1LoadBWarps) * 32u;  // 640 (20 warps)
-inline constexpr uint32_t kRouteHistThreads = 256;
+inline constexpr uint32_t kRouteThreads = 256;
 inline constexpr uint32_t kRoutePlanThreads = 1024;
-inline constexpr uint32_t kMaxHistBlocks = 128;
+static_assert(kTopK == 16u, "route_scatter_kernel assumes kTopK == 16 for idx >> 4");
+static_assert(kNumExperts == 896u && kRouteThreads == 256u, "Phase 2 4-way unroll assumes 896 <= 4 * 256");
 inline constexpr uint32_t kInfoDepth = 4;
 inline constexpr uint32_t kStages = 7;
 inline constexpr uint32_t kSmemBudget = 227 * 1024;
@@ -121,12 +124,12 @@ struct WorkspaceLayout {
   uint32_t max_sf_atoms;
 
   size_t off_meta;
-  size_t off_block_counts;
+  size_t off_expert_counts;
+  size_t off_expert_cursor;
   size_t off_tasks;
   size_t off_permuted_to_token;
   size_t off_act;
   size_t off_act_sf;
-  size_t off_expert_row_base;
   size_t total_bytes;
 
   static SGL_DEVICE_HOST constexpr size_t align256(size_t x) {
@@ -144,8 +147,10 @@ struct WorkspaceLayout {
     size_t cur = 0;
     l.off_meta = cur;
     cur = align256(cur + sizeof(RouteMeta));
-    l.off_block_counts = cur;
-    cur = align256(cur + size_t(kMaxHistBlocks) * kNumExperts * sizeof(uint32_t));
+    l.off_expert_counts = cur;
+    cur = align256(cur + size_t(kNumExperts) * sizeof(uint32_t));
+    l.off_expert_cursor = cur;
+    cur = align256(cur + size_t(kNumExperts) * sizeof(uint32_t));
     l.off_tasks = cur;
     cur = align256(cur + size_t(l.max_tasks) * sizeof(TaskDesc));
     l.off_permuted_to_token = cur;
@@ -154,8 +159,6 @@ struct WorkspaceLayout {
     cur = align256(cur + size_t(l.max_padded_rows) * kInter * sizeof(uint8_t));
     l.off_act_sf = cur;
     cur = align256(cur + size_t(kFc2KStages) * l.max_sf_atoms * kAtomBytes);
-    l.off_expert_row_base = cur;
-    cur = align256(cur + size_t(kNumExperts) * sizeof(uint32_t));
     l.total_bytes = cur;
     return l;
   }
@@ -348,34 +351,66 @@ struct Ring {
   }
 };
 
-// ---- Step 1-3: Deterministic 3-kernel routing chain ------------------------------------------------------------
+// ---- Step 1-4: L2-atomic 4-kernel routing chain ----------------------------------------------------------------
 
-// Kernel 1: multi-CTA block-privatized SMEM histogram -> block_counts[num_blocks, E].
+// Kernel 1: multi-CTA STG.128 init of expert_counts[E] = 0 and permuted_to_token[0..max_padded_rows) = -1.
 template <bool kUsePDL>
-__global__ __launch_bounds__(kRouteHistThreads) void route_hist_kernel(
+__global__ __launch_bounds__(kRouteThreads) void route_init_kernel(
+    uint32_t* __restrict__ expert_counts, int32_t* __restrict__ permuted_to_token, uint32_t max_padded_rows) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t gtid = blockIdx.x * kRouteThreads + tid;
+  const uint32_t stride = gridDim.x * kRouteThreads;
+
+  PDLWaitPrimary<kUsePDL>();
+  auto* ec = assume_global(expert_counts);
+  auto* p2t = assume_global(permuted_to_token);
+
+  if (blockIdx.x == 0u) {
+    constexpr uint32_t kVecCnt4 = kNumExperts >> 2;  // 224
+    if (tid < kVecCnt4) {
+      reinterpret_cast<uint4*>(ec)[tid] = uint4{0u, 0u, 0u, 0u};
+    }
+  }
+  const uint32_t n_vec4 = max_padded_rows >> 2;
+  const uint4 neg1{0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+  for (uint32_t i = gtid; i < n_vec4; i += stride) {
+    reinterpret_cast<uint4*>(p2t)[i] = neg1;
+  }
+  const uint32_t tail_start = n_vec4 << 2;
+  for (uint32_t i = tail_start + gtid; i < max_padded_rows; i += stride) {
+    p2t[i] = -1;
+  }
+
+  PDLTriggerSecondary<kUsePDL>();
+}
+
+// Kernel 2: multi-CTA LDG.128 block-privatized SMEM histogram -> L2 atomicAdd into expert_counts[E].
+template <bool kUsePDL>
+__global__ __launch_bounds__(kRouteThreads) void route_hist_kernel(
     const int32_t* __restrict__ topk_ids,
-    uint32_t* __restrict__ block_counts,
+    uint32_t* __restrict__ expert_counts,
     uint32_t num_tokens,
     uint32_t num_blocks) {
   __shared__ uint32_t s_cnt[kNumExperts];
   const uint32_t tid = threadIdx.x;
   const uint32_t b = blockIdx.x;
 
-  for (uint32_t i = tid; i < kNumExperts; i += kRouteHistThreads) {
+  for (uint32_t i = tid; i < kNumExperts; i += kRouteThreads) {
     s_cnt[i] = 0u;
   }
   PDLWaitPrimary<kUsePDL>();
   __syncthreads();
 
+  const auto* ids_g = assume_global(topk_ids);
   uint32_t start = 0;
   uint32_t end = 0;
   hist_block_range(b, num_blocks, num_tokens, start, end);
   // start and end are multiples of kTopK (16), hence multiples of 4 (16B vectorized loads).
   const uint32_t vec_start = start >> 2;
   const uint32_t vec_end = end >> 2;
-  for (uint32_t vi = vec_start + tid; vi < vec_end; vi += kRouteHistThreads) {
+  for (uint32_t vi = vec_start + tid; vi < vec_end; vi += kRouteThreads) {
     AlignedVector<int32_t, 4> ids;
-    ids.load(topk_ids, vi);
+    ids.load(ids_g, vi);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t e = static_cast<uint32_t>(ids[j]);
@@ -386,9 +421,12 @@ __global__ __launch_bounds__(kRouteHistThreads) void route_hist_kernel(
   }
   __syncthreads();
 
-  uint32_t* dst = block_counts + size_t(b) * kNumExperts;
-  for (uint32_t i = tid; i < kNumExperts; i += kRouteHistThreads) {
-    dst[i] = s_cnt[i];
+  auto* ec = assume_global(expert_counts);
+  for (uint32_t i = tid; i < kNumExperts; i += kRouteThreads) {
+    const uint32_t c = s_cnt[i];
+    if (c > 0u) {
+      atomicAdd(&ec[i], c);
+    }
   }
   PDLTriggerSecondary<kUsePDL>();
 }
@@ -433,37 +471,24 @@ SGL_DEVICE void block_excl_scan_1024_pair(
   out1 = wp1 + incl1 - v1;
 }
 
-// Kernel 2: 1 CTA (1024 threads, 1/expert) dynamic {64, 128, 192} tile planning + LPT TaskDesc queue.
+// Kernel 3: 1 CTA (1024 threads, 1/expert) dynamic {64, 128, 192} tile planning + LPT TaskDesc queue.
 template <bool kUsePDL>
 __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
-    uint32_t* __restrict__ block_counts,
-    uint32_t* __restrict__ expert_row_base,
+    const uint32_t* __restrict__ expert_counts,
+    uint32_t* __restrict__ expert_cursor,
     TaskDesc* __restrict__ tasks,
-    int32_t* __restrict__ permuted_to_token,
-    RouteMeta* __restrict__ meta,
-    uint32_t num_blocks) {
+    RouteMeta* __restrict__ meta) {
   __shared__ uint64_t s_scan0[32];
   __shared__ uint64_t s_scan1[32];
-  __shared__ uint32_t s_pad_start[kNumExperts];
-  __shared__ uint32_t s_pad_end[kNumExperts];
   const uint32_t tid = threadIdx.x;
   const uint32_t warp_id = tid >> 5;
   const uint32_t lane_id = get_lane_id();
 
   PDLWaitPrimary<kUsePDL>();
 
-  // Single pass over block_counts: convert in place to per-expert local exclusive prefix across blocks.
-  uint32_t m = 0u;
-  if (tid < kNumExperts) {
-    for (uint32_t b = 0; b < num_blocks; ++b) {
-      const size_t idx = size_t(b) * kNumExperts + tid;
-      const uint32_t c = block_counts[idx];
-      block_counts[idx] = m;
-      m += c;
-    }
-  }
+  const uint32_t m = (tid < kNumExperts) ? expert_counts[tid] : 0u;
 
-  // Exact Spec section 5 dynamic tile planner.
+  // Dynamic {64, 128, 192} tile planner.
   uint32_t n192 = 0u;
   uint32_t n128 = 0u;
   uint32_t n64 = 0u;
@@ -515,9 +540,7 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
   const uint32_t tot64 = static_cast<uint32_t>((tot1 >> 48) & 0xFFFFu);
 
   if (tid < kNumExperts) {
-    expert_row_base[tid] = row_base;
-    s_pad_start[tid] = row_base + m;
-    s_pad_end[tid] = row_base + padded;
+    expert_cursor[tid] = row_base;
 
     // Emit TaskDesc queue in expert-contiguous LPT order:
     // [multi-tile experts (all tiles of e contiguous)] -> [single 192] -> [single 128] -> [single 64].
@@ -560,83 +583,91 @@ __global__ __launch_bounds__(kRoutePlanThreads, 1) void route_plan_kernel(
     meta->cursor_fc2 = 0ull;
   }
 
-  // Coalesced warp-per-expert padding fill [row_base + m, row_base + padded) -> -1.
-  __syncthreads();
-  for (uint32_t e = warp_id; e < kNumExperts; e += 32u) {
-    const uint32_t ps = s_pad_start[e];
-    const uint32_t pe = s_pad_end[e];
-    for (uint32_t p = ps + lane_id; p < pe; p += 32u) {
-      permuted_to_token[p] = -1;
-    }
-  }
-
   PDLTriggerSecondary<kUsePDL>();
 }
 
-// Kernel 3: multi-CTA deterministic scatter using warp-match (zero atomics, exact (token, k) order).
+// Kernel 4: multi-CTA block-aggregated L2-atomic scatter (1 L2 atomicAdd/non-zero expert/CTA + scalar SMEM scatter).
+// Phase 1 reads external topk_ids only, overlapping route_plan_kernel's tail before PDLWaitPrimary.
 template <bool kUsePDL>
-__global__ __launch_bounds__(kRouteHistThreads) void route_scatter_kernel(
+__global__ __launch_bounds__(kRouteThreads) void route_scatter_kernel(
     const int32_t* __restrict__ topk_ids,
-    const uint32_t* __restrict__ block_offsets,
-    const uint32_t* __restrict__ expert_row_base,
+    uint32_t* __restrict__ expert_cursor,
     int32_t* __restrict__ permuted_to_token,
     int32_t* __restrict__ expanded_to_permuted,
     uint32_t num_tokens,
     uint32_t num_blocks) {
-  __shared__ uint32_t s_cursor[kNumExperts];
+  __shared__ uint32_t s_cnt[kNumExperts];
   const uint32_t tid = threadIdx.x;
-  const uint32_t warp_id = tid >> 5;
-  const uint32_t lane_id = get_lane_id();
   const uint32_t b = blockIdx.x;
 
-  PDLWaitPrimary<kUsePDL>();
-
-  const uint32_t* src_off = block_offsets + size_t(b) * kNumExperts;
-  for (uint32_t i = tid; i < kNumExperts; i += kRouteHistThreads) {
-    s_cursor[i] = expert_row_base[i] + src_off[i];
+  // Phase 1: zero SMEM s_cnt[E] and tally this CTA's [start, end) with LDG.128.
+  for (uint32_t i = tid; i < kNumExperts; i += kRouteThreads) {
+    s_cnt[i] = 0u;
   }
   __syncthreads();
 
+  const auto* ids_g = assume_global(topk_ids);
   uint32_t start = 0;
   uint32_t end = 0;
   hist_block_range(b, num_blocks, num_tokens, start, end);
 
-  for (uint32_t chunk = start; chunk < end; chunk += kRouteHistThreads) {
-    const uint32_t idx = chunk + tid;
-    const bool in = idx < end;
-    const int32_t raw_id = in ? topk_ids[idx] : -1;
-    const uint32_t e = static_cast<uint32_t>(raw_id);
-    const bool valid = in && (e < kNumExperts);
-    // Distinct out-of-range keys for invalid lanes so they never match each other or valid experts.
-    const uint32_t key = valid ? e : (kNumExperts + lane_id);
-    const uint32_t match = __match_any_sync(warp::kFullMask, key);
-    const uint32_t leader = static_cast<uint32_t>(__ffs(static_cast<int>(match)) - 1);
-    const uint32_t rank = static_cast<uint32_t>(__popc(match & ((1u << lane_id) - 1u)));
-    const uint32_t cnt = static_cast<uint32_t>(__popc(match));
-
-    uint32_t perm_pos = 0u;
-    // Sequential warp turns preserve exact (token, k) ordering without any atomics.
-    constexpr uint32_t kNumWarps = kRouteHistThreads / 32u;
+  const uint32_t vec_start = start >> 2;
+  const uint32_t vec_end = end >> 2;
+  for (uint32_t vi = vec_start + tid; vi < vec_end; vi += kRouteThreads) {
+    AlignedVector<int32_t, 4> ids;
+    ids.load(ids_g, vi);
 #pragma unroll
-    for (uint32_t w = 0; w < kNumWarps; ++w) {
-      if (warp_id == w) {
-        uint32_t base = 0u;
-        if (valid && lane_id == leader) {
-          base = s_cursor[key];
-          s_cursor[key] = base + cnt;
-        }
-        base = __shfl_sync(warp::kFullMask, base, static_cast<int>(leader));
-        if (valid) {
-          perm_pos = base + rank;
-        }
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t e = static_cast<uint32_t>(ids[j]);
+      if (e < kNumExperts) {
+        atomicAdd(&s_cnt[e], 1u);
       }
-      __syncthreads();
     }
+  }
 
-    if (in) {
-      expanded_to_permuted[idx] = valid ? static_cast<int32_t>(perm_pos) : -1;
-      if (valid) {
-        permuted_to_token[perm_pos] = static_cast<int32_t>(idx / kTopK);
+  // Wait for route_plan_kernel to publish expert_cursor[E] before Phase 2; syncs Phase 1 SMEM writes.
+  PDLWaitPrimary<kUsePDL>();
+  __syncthreads();
+
+  // Phase 2: 1 returning L2 ATOMG per non-zero expert per CTA (4-way unrolled for latency hiding).
+  auto* ec = assume_global(expert_cursor);
+  uint32_t cnt_val[4];
+  uint32_t base_res[4];
+#pragma unroll
+  for (uint32_t iter = 0u; iter < 4u; ++iter) {
+    const uint32_t e = tid + iter * kRouteThreads;
+    cnt_val[iter] = (e < kNumExperts) ? s_cnt[e] : 0u;
+    base_res[iter] = 0u;
+  }
+#pragma unroll
+  for (uint32_t iter = 0u; iter < 4u; ++iter) {
+    if (cnt_val[iter] > 0u) {
+      const uint32_t e = tid + iter * kRouteThreads;
+      base_res[iter] = atomicAdd(&ec[e], cnt_val[iter]);
+    }
+  }
+#pragma unroll
+  for (uint32_t iter = 0u; iter < 4u; ++iter) {
+    if (cnt_val[iter] > 0u) {
+      const uint32_t e = tid + iter * kRouteThreads;
+      s_cnt[e] = base_res[iter];
+    }
+  }
+  __syncthreads();
+
+  // Phase 3: local scatter via SMEM s_cnt[e] (zero L2 atomics, zero warp serial turns).
+  auto* p2t = assume_global(permuted_to_token);
+  auto* e2p = assume_global(expanded_to_permuted);
+  for (uint32_t chunk = start; chunk < end; chunk += kRouteThreads) {
+    const uint32_t idx = chunk + tid;
+    if (idx < end) {
+      const uint32_t e = static_cast<uint32_t>(ids_g[idx]);
+      if (e < kNumExperts) {
+        const uint32_t perm_pos = atomicAdd(&s_cnt[e], 1u);
+        e2p[idx] = static_cast<int32_t>(perm_pos);
+        p2t[perm_pos] = static_cast<int32_t>(idx >> 4);
+      } else {
+        e2p[idx] = -1;
       }
     }
   }
@@ -1796,6 +1827,7 @@ struct K31PrefillMoe {
 
     const Context ctx{
         .dev = dev,
+        .num_sm = num_sm,
         .grid = grid,
         .num_tokens = num_tokens,
         .layout = layout,
@@ -1809,6 +1841,7 @@ struct K31PrefillMoe {
  private:
   struct Context {
     DLDevice dev;
+    uint32_t num_sm;
     uint32_t grid;
     uint32_t num_tokens;
     device::k31_prefill_moe::WorkspaceLayout layout;
@@ -1820,26 +1853,29 @@ struct K31PrefillMoe {
     using namespace device::k31_prefill_moe;
 
     const auto meta = reinterpret_cast<RouteMeta*>(ctx.ws + ctx.layout.off_meta);
-    const auto block_counts = reinterpret_cast<uint32_t*>(ctx.ws + ctx.layout.off_block_counts);
-    const auto expert_row_base = reinterpret_cast<uint32_t*>(ctx.ws + ctx.layout.off_expert_row_base);
+    const auto expert_counts = reinterpret_cast<uint32_t*>(ctx.ws + ctx.layout.off_expert_counts);
+    const auto expert_cursor = reinterpret_cast<uint32_t*>(ctx.ws + ctx.layout.off_expert_cursor);
     const auto tasks = reinterpret_cast<TaskDesc*>(ctx.ws + ctx.layout.off_tasks);
     const auto permuted_to_token = reinterpret_cast<int32_t*>(ctx.ws + ctx.layout.off_permuted_to_token);
 
-    const auto num_blocks = std::min(kMaxHistBlocks, std::max(1u, div_ceil(ctx.num_tokens * kTopK, 1024u)));
+    const auto grid_init = std::min(ctx.num_sm, std::max(1u, div_ceil(ctx.layout.max_padded_rows >> 2, kRouteThreads)));
+    const auto num_blocks = std::min(ctx.num_sm, std::max(1u, div_ceil(ctx.num_tokens * kTopK, 1024u)));
 
-    LaunchKernel(num_blocks, kRouteHistThreads, ctx.dev)
+    LaunchKernel(grid_init, kRouteThreads, ctx.dev)
         .enable_pdl(kUsePDL)
-        .launch(route_hist_kernel<kUsePDL>, topk_ids, block_counts, ctx.num_tokens, num_blocks);
+        .launch(route_init_kernel<kUsePDL>, expert_counts, permuted_to_token, ctx.layout.max_padded_rows);
+    LaunchKernel(num_blocks, kRouteThreads, ctx.dev)
+        .enable_pdl(kUsePDL)
+        .launch(route_hist_kernel<kUsePDL>, topk_ids, expert_counts, ctx.num_tokens, num_blocks);
     LaunchKernel(1, kRoutePlanThreads, ctx.dev)
         .enable_pdl(kUsePDL)
-        .launch(route_plan_kernel<kUsePDL>, block_counts, expert_row_base, tasks, permuted_to_token, meta, num_blocks);
-    LaunchKernel(num_blocks, kRouteHistThreads, ctx.dev)
+        .launch(route_plan_kernel<kUsePDL>, expert_counts, expert_cursor, tasks, meta);
+    LaunchKernel(num_blocks, kRouteThreads, ctx.dev)
         .enable_pdl(kUsePDL)
         .launch(
             route_scatter_kernel<kUsePDL>,
             topk_ids,
-            block_counts,
-            expert_row_base,
+            expert_cursor,
             permuted_to_token,
             expanded_idx,
             ctx.num_tokens,
