@@ -253,7 +253,7 @@ SGL_DEVICE void tma_gather4_2cta(
     int32_t r3,
     uint32_t bar_cluster) {
   asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2 "
+      "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2 "
       "[%0], [%1, {%2, %3, %4, %5, %6}], [%7];" ::"r"(dst),
       "l"(tmap),
       "r"(x),
@@ -271,7 +271,7 @@ SGL_DEVICE float tanh_approx(float x) {
   return y;
 }
 
-SGL_DEVICE void ld_16x128b_x8(uint32_t taddr, float (&r)[16]) {
+SGL_DEVICE void tcgen05_ld_16x128b_x8(uint32_t taddr, float (&r)[16]) {
   asm volatile(
       "tcgen05.ld.sync.aligned.16x128b.x8.b32 "
       "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
@@ -1066,8 +1066,8 @@ __global__ __launch_bounds__(kFc1NumThreads, 1) void fc1_mxfp4_mxfp8_situ(
 
         // Zero-SHFL TMEM load: 2 x 16x128b.x8 (s0 = even ch (up, gate), s1 = odd ch (up, gate)).
         float s0[16], s1[16];
-        ptx::ld_16x128b_x8(taddr_q + sub_base, s0);
-        ptx::ld_16x128b_x8(taddr_q + (16u << 16) + sub_base, s1);
+        ptx::tcgen05_ld_16x128b_x8(taddr_q + sub_base, s0);
+        ptx::tcgen05_ld_16x128b_x8(taddr_q + (16u << 16) + sub_base, s1);
         if (sub == my_last_valid_sub) {
           tcgen05::wait_ld();
           tcgen05::fence_before_thread_sync();
