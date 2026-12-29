@@ -1,18 +1,25 @@
 """Small-M router-gate logits as a single Triton matvec launch."""
 
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.gemm.router_gate_matvec_cuda import (
     router_gate_matvec_cuda,
     use_router_gate_matvec_cuda,
 )
-from sglang.srt.environ import envs
-from sglang.srt.utils import is_sm90_supported
 
-_is_sm90 = is_sm90_supported()
+
+def _cuda_matvec_enabled() -> bool:
+    if not current_arch().is_sm(9, 0):
+        return False
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
 
 
 @triton.jit
@@ -85,7 +92,10 @@ ROUTER_GATE_MATVEC_MAX_M = 8
 
 
 def router_gate_matvec(
-    hidden_states: torch.Tensor, weight: torch.Tensor
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    use_cuda: Optional[bool] = None,
 ) -> torch.Tensor:
     """Small-M router-gate logits: one triton launch replacing the library
     path — for fp32 gate weights the eager upcast + fp32 GEMM + splitKreduce
@@ -116,10 +126,8 @@ def router_gate_matvec(
         and weight.is_contiguous()
     )
     if (
-        _is_sm90
-        and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
-        and use_router_gate_matvec_cuda(hidden_states, weight)
-    ):
+        _cuda_matvec_enabled() if use_cuda is None else use_cuda
+    ) and use_router_gate_matvec_cuda(hidden_states, weight):
         return router_gate_matvec_cuda(hidden_states, weight)
     M, K = hidden_states.shape
     E = weight.shape[0]

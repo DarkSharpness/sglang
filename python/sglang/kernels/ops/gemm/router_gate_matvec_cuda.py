@@ -23,13 +23,14 @@ def _max_m_bucket(m: int) -> int:
 def _jit_router_gate_matvec_module(
     w_dtype: torch.dtype, max_m: int, rows: int
 ) -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("router_gate_matvec_cuda requires CUDA SM80+")
     args = make_cpp_args(w_dtype, max_m, rows)
     return load_jit(
         "router_gate_matvec",
         *args,
         cuda_files=["gemm/router_gate_matvec.cuh"],
         cuda_wrappers=[("run", f"sglang::RouterGateMatvecKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
     )
 
 
@@ -46,12 +47,17 @@ def use_router_gate_matvec_cuda(
         return False
     m, k = x.shape
     e = weight.shape[0]
-    chunk = _THREADS * (8 if weight.dtype == torch.bfloat16 else 4)
+    vec = 8 if weight.dtype == torch.bfloat16 else 4
+    chunk = _THREADS * vec
     return (
         1 <= m <= _MAX_M
+        and k >= chunk
         and k % chunk == 0
+        and e >= rows
         and e % rows == 0
-        and current_arch().is_sm(9)
+        and x.data_ptr() % (vec * 2) == 0
+        and weight.data_ptr() % 16 == 0
+        and current_arch().is_sm_at_least(8)
     )
 
 
@@ -59,9 +65,9 @@ def router_gate_matvec_cuda(
     x: torch.Tensor, weight: torch.Tensor, rows: int = _ROWS
 ) -> torch.Tensor:
     """out[M, E] fp32 = x[M, K] (bf16) @ weight[E, K]^T (fp32 or bf16)."""
-    m, k = x.shape
+    m = x.shape[0]
     e = weight.shape[0]
-    out = torch.empty((m, e), dtype=torch.float32, device=x.device)
     module = _jit_router_gate_matvec_module(weight.dtype, _max_m_bucket(m), rows)
+    out = torch.empty((m, e), dtype=torch.float32, device=x.device)
     module.run(x, weight, out)
     return out
