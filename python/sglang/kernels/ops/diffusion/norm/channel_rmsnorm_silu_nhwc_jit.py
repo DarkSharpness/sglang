@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Callable, Iterable
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -101,8 +102,8 @@ def can_use_channel_rmsnorm_silu_nhwc(
 ) -> bool:
     if not (
         x.is_cuda
-        and torch.version.hip is None
         and not torch.compiler.is_compiling()
+        and current_arch().cuda is not None
         and x.dtype is torch.bfloat16
         and x.numel() > 0
         and is_channels_last_dense(x)
@@ -136,14 +137,13 @@ def channel_rmsnorm_silu_nhwc(
     dims = _channel_last_dims(x)
     channels = x.shape[1]
     vec, lanes, units = _specialization(channels)
-    with torch.cuda.device(x.device):
-        _jit_module(vec, lanes, units, bias is not None).run(
-            out.permute(*dims).view(-1, channels),
-            x.permute(*dims).view(-1, channels),
-            gamma.reshape(-1),
-            (gamma if bias is None else bias).reshape(-1),
-            float(scale),
-        )
+    _jit_module(vec, lanes, units, bias is not None).run(
+        out.permute(*dims).view(-1, channels),
+        x.permute(*dims).view(-1, channels),
+        gamma.view(-1),
+        None if bias is None else bias.view(-1),
+        scale,
+    )
     return out
 
 
