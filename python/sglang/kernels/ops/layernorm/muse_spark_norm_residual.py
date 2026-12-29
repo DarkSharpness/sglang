@@ -45,13 +45,11 @@ def _fused_norm_residual_config(
 
 
 def _jit_launch_config_ok(hidden_size: int) -> bool:
-    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import _launch_config
+    from sglang.kernels.ops.layernorm.muse_spark_norm_residual_jit import (
+        is_hidden_size_supported,
+    )
 
-    try:
-        _launch_config(hidden_size, 1)
-    except RuntimeError:
-        return False
-    return True
+    return is_hidden_size_supported(hidden_size)
 
 
 @triton.jit
