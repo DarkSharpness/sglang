@@ -18,6 +18,8 @@ _MAX_THREAD_N = 256
 
 @cache_once
 def _jit_gptq_marlin_module(dtype: torch.dtype) -> Module:
+    if not current_arch().is_sm_at_least(8):
+        raise RuntimeError("gptq_marlin_gemm requires CUDA SM80+")
     args = make_cpp_args(dtype)
     return load_jit(
         "gptq_marlin",
