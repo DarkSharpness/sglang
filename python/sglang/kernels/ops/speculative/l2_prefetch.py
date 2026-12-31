@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Iterable, List, Sequence, Tuple
 
 import torch
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 if TYPE_CHECKING:
@@ -14,6 +15,8 @@ L2_PREFETCH_CHUNK_BYTES = 4096
 
 @cache_once
 def _l2_prefetch_module() -> Module:
+    if not current_arch().is_sm_at_least(9):
+        raise RuntimeError("l2_prefetch requires CUDA SM90+ (Hopper or later)")
     return load_jit(
         "l2_prefetch",
         cuda_files=["speculative/l2_prefetch.cuh"],
